@@ -6,6 +6,8 @@ from app.models.chat import Chat
 from app.models.document import Document, ProcessingJob
 from app.models.enums import DocumentStatus, JobStatus
 from app.core.aws import upload_file_to_s3
+from app.core.config import settings
+from app.core.rate_limit import enforce_rate_limit
 import uuid
 import os
 import logging
@@ -43,10 +45,20 @@ async def upload_document(
     chat = result.scalar_one_or_none()
     if not chat:
         raise HTTPException(status_code=404, detail="Chat not found or access denied")
-        
-    # 2. Validate file type
+
+    # 2. Validate file type (before rate limiting so unsupported typos don't burn quota)
     if file.content_type not in ALLOWED_MIME_TYPES:
         raise HTTPException(status_code=415, detail="Unsupported file format")
+
+    # 2b. Per-user hourly document upload rate limit (fail-open if Redis unset/down)
+    max_docs = int(getattr(settings, "MAX_DOCUMENTS_PER_HOUR_PER_USER", 20))
+    await enforce_rate_limit(
+        user_id=user_id,
+        bucket="doc_upload",
+        limit=max_docs,
+        window_seconds=3600,
+        detail=f"Upload limit reached ({max_docs} documents per hour). Please try again later.",
+    )
         
     # 3. Validate file size
     content = await file.read()
@@ -57,8 +69,16 @@ async def upload_document(
     # Reset file pointer after reading
     await file.seek(0)
     
-    # 4. Sanitize filename — strip any path traversal sequences (e.g. ../../etc/passwd)
-    safe_filename = os.path.basename(file.filename or "upload").strip()
+    # 4. Sanitize filename — strip path traversal, control chars, and prompt delimiter chars
+    import re
+    raw_name = os.path.basename(file.filename or "upload").strip()
+    safe_filename = re.sub(r"[\x00-\x1f\x7f]+", " ", raw_name)
+    for ch in ("[", "]", "|", "<", ">", '"', "`"):
+        safe_filename = safe_filename.replace(ch, "")
+    safe_filename = re.sub(r"\s+", " ", safe_filename).strip()
+    if len(safe_filename) > 200:
+        stem, ext = os.path.splitext(safe_filename)
+        safe_filename = (stem[: max(1, 200 - len(ext))] + ext).strip()
     if not safe_filename:
         safe_filename = "upload"
 

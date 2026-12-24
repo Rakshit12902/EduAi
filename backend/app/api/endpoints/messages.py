@@ -1,24 +1,109 @@
-import json
 import asyncio
+import json
+import logging
 import re
-from typing import List, Dict, Any, Optional
-from fastapi import APIRouter, Depends, HTTPException, status
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy import desc
+from sqlalchemy.orm import selectinload
 
-from app.db.session import AsyncSessionLocal
-from app.api.deps import get_db, get_current_user
-from app.schemas.message import MessageCreate, MessageResponse, MessageSourceSchema
-from app.models.chat import Chat
-from app.models.message import Message, MessageSource
-from app.models.enums import MessageRole, AnswerType
-from app.models.user import UserProfile
-from app.core.rag import embed_query, retrieve_chunks, rerank_chunks, build_prompt, groq_client
+from app.api.deps import get_current_user, get_db
 from app.core.config import settings
+from app.core.rate_limit import enforce_rate_limit
+from app.core.rag import (
+    build_prompt_with_chunks,
+    embed_query,
+    format_source_locator,
+    groq_client,
+    is_summary_intent,
+    rerank_chunks,
+    retrieve_chunks,
+)
+from app.core.token_budget import (
+    cap_output_tokens,
+    estimate_messages_tokens,
+    estimate_tokens,
+    get_budget,
+)
+from app.db.session import AsyncSessionLocal
+from app.models.chat import Chat
+from app.models.document import Document
+from app.models.enums import AnswerType, MessageRole
+from app.models.message import Message, MessageSource
+from app.models.user import UserProfile
+from app.schemas.message import MessageCreate, MessageResponse
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
+
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+GEMINI_FALLBACK_MODEL = "gemini-3.6-flash"
+STREAM_CHUNK_TIMEOUT_SECONDS = 30.0
+STRONG_UNCITED_SCORE = 0.75
+
+# Single source of truth mapping UI/legacy model IDs -> (provider, api_model_id).
+MODEL_CONFIG_MAP: Dict[str, Tuple[str, str]] = {
+    # Gemini models (route directly to their real API model ID)
+    "gemini-3.8-flash": ("gemini", "gemini-3.8-flash"),
+    "gemini-3.6-flash": ("gemini", "gemini-3.6-flash"),
+    # Active Groq models
+    "openai/gpt-oss-120b": ("groq", "openai/gpt-oss-120b"),
+    "openai/gpt-oss-20b": ("groq", "openai/gpt-oss-20b"),
+    "qwen/qwen3.8-27b": ("groq", "qwen/qwen3.8-27b"),
+    "qwen/qwen3.6-27b": ("groq", "qwen/qwen3.8-27b"),
+    # Short aliases
+    "gpt-oss-120b": ("groq", "openai/gpt-oss-120b"),
+    "gpt-oss-20b": ("groq", "openai/gpt-oss-20b"),
+    "qwen3.8-27b": ("groq", "qwen/qwen3.8-27b"),
+    # Legacy aliases
+    "claude-sonnet-4.6": ("groq", "openai/gpt-oss-120b"),
+    "claude-opus-4.6": ("groq", "openai/gpt-oss-120b"),
+    "llama-3.3-70b-versatile": ("groq", "openai/gpt-oss-120b"),
+    "llama-3.1-8b-instant": ("groq", "openai/gpt-oss-20b"),
+    "deepseek-r1-distill-llama-70b": ("groq", "qwen/qwen3.8-27b"),
+    "gemma2-9b-it": ("groq", "openai/gpt-oss-20b"),
+    "gemma-2-9b-it": ("groq", "openai/gpt-oss-20b"),
+}
+
+# Avoid matching code/array indexing like state[S1]; support [S1, S2] and [S1; S2].
+_CITATION_GROUP_RE = re.compile(r"(?<![A-Za-z0-9_])\[((?:S\d+\s*[,;]\s*)*S\d+)\]")
+_CITATION_NUM_RE = re.compile(r"S(\d+)")
+_MODEL_NOT_FOUND_STATUS_RE = re.compile(r"\b404\b")
+_REFUSAL_RE = re.compile(
+    r"\b(?:cannot\s+find|could\s+not\s+find|do\s+not\s+know|don't\s+know|"
+    r"no\s+information\s+(?:available|found|provided)|"
+    r"not\s+(?:available|mentioned)\s+in\s+(?:the|this|your)\s+(?:uploaded|provided|doc(?:ument)?|pdf|file|video|notes?|context|source)|"
+    r"(?:doc(?:ument)?|pdf|file|video|notes?)\s+does(?:n't|\s+not)\s+mention|"
+    r"not\s+in\s+the\s+(?:uploaded|provided)|unable\s+to\s+find|"
+    r"(?:doc(?:ument)?|pdf|file|video|notes?)\s+mein[^.\n]{0,40}\bnahi[n]?\s+(?:mili|mila|mile|hai|diya|diye|maujood))\b|"
+    r"(?:दस्तावेज़|पीडीएफ|फ़ाइल|वीडियो)\s+में[^।\n]{0,40}(?:उपलब्ध\s+नहीं|नहीं\s+(?:मिली|मिला|है|दिया))",
+    re.IGNORECASE,
+)
+
+_gemini_client_cache: Optional[Any] = None
+_gemini_client_key: Optional[str] = None
+
+
+def _get_gemini_client() -> Any:
+    global _gemini_client_cache, _gemini_client_key
+    api_key = settings.GEMINI_API_KEY
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is not configured.")
+    if _gemini_client_cache is None or _gemini_client_key != api_key:
+        from google import genai
+
+        _gemini_client_cache = genai.Client(api_key=api_key)
+        _gemini_client_key = api_key
+    return _gemini_client_cache
+
 
 class ThinkFilter:
     def __init__(self):
@@ -26,7 +111,7 @@ class ThinkFilter:
         self.buffer = ""
         self.think_start_tag = "<think>"
         self.think_end_tag = "</think>"
-    
+
     def process(self, chunk: str) -> str:
         self.buffer += chunk
         output = ""
@@ -35,7 +120,7 @@ class ThinkFilter:
                 end_idx = self.buffer.find(self.think_end_tag)
                 if end_idx != -1:
                     self.in_think = False
-                    self.buffer = self.buffer[end_idx + len(self.think_end_tag):]
+                    self.buffer = self.buffer[end_idx + len(self.think_end_tag) :]
                 else:
                     potential_partial = False
                     for i in range(1, len(self.think_end_tag)):
@@ -51,7 +136,7 @@ class ThinkFilter:
                 if start_idx != -1:
                     output += self.buffer[:start_idx]
                     self.in_think = True
-                    self.buffer = self.buffer[start_idx + len(self.think_start_tag):]
+                    self.buffer = self.buffer[start_idx + len(self.think_start_tag) :]
                 else:
                     potential_partial = False
                     for i in range(1, len(self.think_start_tag)):
@@ -67,40 +152,412 @@ class ThinkFilter:
         return output
 
     def flush(self) -> str:
-        if self.in_think and self.buffer:
+        if self.in_think:
             return "\n\n*[The AI's reasoning process exceeded the token limit and was cut off. Try asking a simpler question.]*"
         return self.buffer
 
-from sqlalchemy.orm import selectinload
+
+def resolve_model(user_model: str) -> Tuple[str, str]:
+    """Resolve a UI or legacy model ID to (provider, api_model_id)."""
+    key = (user_model or "").strip()
+    if key in MODEL_CONFIG_MAP:
+        return MODEL_CONFIG_MAP[key]
+    key_lower = key.lower()
+    if key_lower in MODEL_CONFIG_MAP:
+        return MODEL_CONFIG_MAP[key_lower]
+    return ("groq", DEFAULT_GROQ_MODEL)
+
+
+def _is_model_not_found_error(exc: Exception) -> bool:
+    """
+    Detect model-specific 404 / unsupported-model errors so Gemini falls back
+    to gemini-3.6-flash without false-positives on request IDs or parameter errors.
+    """
+    status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if status_code == 404:
+        return True
+    msg = str(exc).lower()
+    has_model_context = any(k in msg for k in ("model", "models/"))
+    if _MODEL_NOT_FOUND_STATUS_RE.search(msg) and (has_model_context or "not_found" in msg):
+        return True
+    if "not_found" in msg and has_model_context:
+        return True
+    if has_model_context and any(
+        phrase in msg
+        for phrase in (
+            "is not found",
+            "model not found",
+            "not supported for generatecontent",
+            "unsupported model",
+            "model not available",
+        )
+    ):
+        return True
+    return False
+
+
+def _build_attempt_chain(primary_provider: str, primary_model: str) -> List[Tuple[str, str, bool]]:
+    """
+    Build ordered list of (provider, model_id, only_if_gemini_404).
+    - Primary Gemini: requested model -> gemini-3.6-flash (only on 404/unsupported) -> Groq backup.
+    - Primary Groq: requested model -> Gemini 3.8 Flash -> gemini-3.6-flash (only on 404/unsupported).
+    """
+    attempts: List[Tuple[str, str, bool]] = []
+    if primary_provider == "gemini":
+        if settings.GEMINI_API_KEY:
+            attempts.append(("gemini", primary_model, False))
+            if primary_model != GEMINI_FALLBACK_MODEL:
+                attempts.append(("gemini", GEMINI_FALLBACK_MODEL, True))
+        attempts.append(("groq", DEFAULT_GROQ_MODEL, False))
+    else:
+        attempts.append(("groq", primary_model, False))
+        if settings.GEMINI_API_KEY:
+            attempts.append(("gemini", DEFAULT_GEMINI_MODEL, False))
+            if DEFAULT_GEMINI_MODEL != GEMINI_FALLBACK_MODEL:
+                attempts.append(("gemini", GEMINI_FALLBACK_MODEL, True))
+    return attempts
+
+
+def _build_gemini_contents(messages: List[Dict[str, str]]) -> Tuple[Optional[str], List[Any]]:
+    """
+    Convert OpenAI-style messages into Gemini (system_instruction, List[types.Content]).
+    Drops leading model turns and merges consecutive same-role turns for API validity.
+    """
+    from google.genai import types
+
+    system_parts: List[str] = []
+    turns: List[Tuple[str, str]] = []
+
+    for msg in messages:
+        role = (msg.get("role") or "").strip().lower()
+        content = (msg.get("content") or "").strip()
+        if not content:
+            continue
+        if role == "system":
+            system_parts.append(content)
+            continue
+        gemini_role = "model" if role == "assistant" else "user"
+        if not turns and gemini_role == "model":
+            continue
+        if turns and turns[-1][0] == gemini_role:
+            prev_role, prev_text = turns[-1]
+            turns[-1] = (prev_role, f"{prev_text}\n\n{content}")
+        else:
+            turns.append((gemini_role, content))
+
+    system_instruction = "\n\n".join(system_parts) if system_parts else None
+    contents = [
+        types.Content(role=role, parts=[types.Part(text=text)])
+        for role, text in turns
+    ]
+    return system_instruction, contents
+
+
+def _extract_chunk_text(chunk: Any) -> str:
+    """Safely extract text from either a Groq ChatCompletionChunk or Gemini GenerateContentResponse."""
+    if chunk is None:
+        return ""
+    if hasattr(chunk, "choices"):
+        choices = chunk.choices or []
+        if choices and getattr(choices[0], "delta", None) is not None:
+            return getattr(choices[0].delta, "content", None) or ""
+        return ""
+
+    try:
+        return getattr(chunk, "text", None) or ""
+    except ValueError:
+        candidates = getattr(chunk, "candidates", None) or []
+        if not candidates or not getattr(candidates[0], "content", None):
+            return ""
+        parts = getattr(candidates[0].content, "parts", None) or []
+        texts = [
+            p.text
+            for p in parts
+            if isinstance(getattr(p, "text", None), str) and not (getattr(p, "thought", False) is True)
+        ]
+        return "".join(texts)
+
+
+def _extract_finish_reason(chunk: Any) -> Optional[str]:
+    if chunk is None:
+        return None
+    if hasattr(chunk, "choices") and chunk.choices:
+        return getattr(chunk.choices[0], "finish_reason", None)
+    return None
+
+
+def _extract_chunk_total_tokens(chunk: Any) -> Optional[int]:
+    """Extract total token count reported on final streaming chunk, when provided."""
+    if chunk is None:
+        return None
+    usage_meta = getattr(chunk, "usage_metadata", None)
+    if usage_meta is not None:
+        total = getattr(usage_meta, "total_token_count", None)
+        if total:
+            return int(total)
+    usage = getattr(chunk, "usage", None)
+    if usage is None:
+        x_groq = getattr(chunk, "x_groq", None)
+        usage = getattr(x_groq, "usage", None) if x_groq is not None else None
+    if usage is not None:
+        total = getattr(usage, "total_tokens", None)
+        if total:
+            return int(total)
+    return None
+
+
+def _build_groq_kwargs(
+    model_id: str,
+    messages: List[Dict[str, str]],
+    temperature: float,
+    max_tokens: int,
+) -> Dict[str, Any]:
+    """Build kwargs for groq AsyncCompletions.create with safe reasoning control."""
+    kwargs: Dict[str, Any] = {
+        "messages": messages,
+        "model": model_id,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": True,
+    }
+    lower_id = model_id.lower()
+    # gpt-oss-* returns 400 on "none" -> use "low".
+    # qwen3* enables <think> reasoning by default -> explicitly disable with "none" for RAG.
+    if lower_id.startswith("openai/gpt-oss-"):
+        kwargs["extra_body"] = {"reasoning_effort": "low"}
+    elif lower_id.startswith("qwen/qwen3"):
+        kwargs["extra_body"] = {"reasoning_effort": "none"}
+    return kwargs
+
+
+def _parse_cited_indices(text: str, max_index: int) -> List[int]:
+    """Parse unique 1-based [S1] / [S1, S2] / [S1; S2] citation indices in order of first appearance."""
+    if not text or max_index <= 0:
+        return []
+    seen = set()
+    ordered: List[int] = []
+    for group in _CITATION_GROUP_RE.findall(text):
+        for num_str in _CITATION_NUM_RE.findall(group):
+            idx = int(num_str)
+            if 1 <= idx <= max_index and idx not in seen:
+                seen.add(idx)
+                ordered.append(idx)
+    return ordered
+
+
+def _sanitize_excerpt(text: str, max_length: int = 400) -> str:
+    if not text:
+        return ""
+    # Strip legacy bracketed parser headers:
+    # 1) Whole header line "[Page 2 Visual Content: header]\nActual text"
+    # 2) Single/multi-line wrapper "[Page 1 Visual Content: Hello world]" or "[Page 2:\nLine 1]"
+    header_line_match = re.match(
+        r"^\[(?:Page\s*\d+|Image\s*\d+|Uploaded\s*Image\s*Content)[^\n\]]*\]\s*\n(.*)$",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if header_line_match:
+        cleaned = header_line_match.group(1)
+    else:
+        single_line_match = re.match(
+            r"^\[(?:Page\s*\d+|Image\s*\d+|Uploaded\s*Image\s*Content)[^:\n\]]*:\s*(.*)$",
+            text,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if single_line_match:
+            cleaned = single_line_match.group(1)
+            stripped_r = cleaned.rstrip()
+            if stripped_r.endswith("]") and stripped_r.count("]") > stripped_r.count("["):
+                cleaned = stripped_r[:-1]
+        else:
+            cleaned = re.sub(
+                r"^\[(?:Page\s*\d+|Image\s*\d+|Uploaded\s*Image\s*Content)[^\n\]]*\]\s*",
+                "",
+                text,
+                flags=re.IGNORECASE,
+            )
+    cleaned = re.sub(
+        r"#{1,6}\s*(?:Verbatim\s*Text\s*Extraction|Extracted\s*Text|Visual\s*Diagram\s*Description)[:\s]*\n*",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"^---\s*Page\s*\d+\s*---\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\(Logo:[^\)]*\)", "", cleaned, flags=re.IGNORECASE)
+    cleaned = cleaned.strip()
+    if len(cleaned) <= max_length:
+        return cleaned
+    truncated = cleaned[:max_length]
+    last_space = truncated.rfind(" ")
+    if last_space > int(max_length * 0.7):
+        truncated = truncated[:last_space]
+    return truncated.strip() + "..."
+
+
+def _safe_uuid(value: Any) -> Optional[uuid.UUID]:
+    if not value:
+        return None
+    if isinstance(value, uuid.UUID):
+        return value
+    try:
+        return uuid.UUID(str(value))
+    except (ValueError, TypeError):
+        return None
+
+
+def _safe_int(value: Any) -> Optional[int]:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (ValueError, TypeError):
+        return None
+
+
+def _build_sources(
+    full_response: str,
+    prompt_chunks: List[Any],
+    summary_mode: bool,
+) -> Tuple[AnswerType, List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Build SSE and DB source payloads from cited [S#] markers.
+    - If valid [S#] markers appear in the answer, include ONLY those cited sources.
+    - If none appear:
+      * Summary queries with loaded doc chunks fall back to those sampled chunks
+        unless the answer looks like a refusal / not-found response.
+      * Specific Q&A falls back ONLY for chunks scoring >= STRONG_UNCITED_SCORE (0.75),
+        logging uncited_max_score for Phase 1 calibration.
+      * Otherwise return [] with AnswerType.general.
+    """
+    if not prompt_chunks:
+        return AnswerType.general, [], []
+
+    cited_indices = _parse_cited_indices(full_response, len(prompt_chunks))
+    selected_pairs: List[Tuple[str, Any]] = []
+
+    if cited_indices:
+        selected_pairs = [(f"S{idx}", prompt_chunks[idx - 1]) for idx in cited_indices]
+    elif summary_mode:
+        if not _REFUSAL_RE.search(full_response or ""):
+            selected_pairs = [(f"S{idx}", ch) for idx, ch in enumerate(prompt_chunks, start=1)]
+    else:
+        max_uncited = max(float(getattr(ch, "score", 0.0)) for ch in prompt_chunks)
+        logger.info("rag_uncited_response chunks_in_prompt=%d uncited_max_score=%.4f", len(prompt_chunks), max_uncited)
+        strong_pairs = [
+            (f"S{idx}", ch)
+            for idx, ch in enumerate(prompt_chunks, start=1)
+            if float(getattr(ch, "score", 0.0)) >= STRONG_UNCITED_SCORE
+        ]
+        selected_pairs = strong_pairs
+
+    if not selected_pairs:
+        return AnswerType.general, [], []
+
+    sources_sse: List[Dict[str, Any]] = []
+    sources_db: List[Dict[str, Any]] = []
+
+    for tag, chunk in selected_pairs:
+        payload = getattr(chunk, "payload", None) or {}
+        raw_text = payload.get("text") or payload.get("chunk_text") or ""
+        page_num, locator = format_source_locator(payload, raw_text)
+        raw_score = float(getattr(chunk, "score", 0.0))
+        retrieval_mode = getattr(chunk, "retrieval_mode", "vector")
+
+        score_value: Optional[float]
+        if retrieval_mode == "summary" and raw_score <= 0.0:
+            score_value = None
+        else:
+            score_value = round(max(0.0, min(1.0, raw_score)), 4)
+
+        cleaned_excerpt = _sanitize_excerpt(raw_text, max_length=400)
+        doc_id_str = payload.get("document_id")
+        doc_uuid = _safe_uuid(doc_id_str)
+        chunk_uuid = _safe_uuid(payload.get("chunk_id") or getattr(chunk, "id", None))
+        chunk_index = _safe_int(payload.get("chunk_index"))
+
+        sse_item: Dict[str, Any] = {
+            "tag": tag,
+            "document_id": str(doc_id_str) if doc_id_str else None,
+            "filename": payload.get("filename") or "Document",
+            "source_type": payload.get("source_type") or "file",
+            "page_number": page_num,
+            "locator": locator,
+            "excerpt": cleaned_excerpt,
+            "relevance_score": score_value,
+        }
+        start_seconds = _safe_int(payload.get("start_seconds"))
+        end_seconds = _safe_int(payload.get("end_seconds"))
+        if start_seconds is not None:
+            sse_item["start_seconds"] = max(0, start_seconds)
+        if end_seconds is not None:
+            sse_item["end_seconds"] = max(0, end_seconds)
+
+        if sse_item["source_type"] == "youtube":
+            from app.services.youtube_utils import (
+                VIDEO_ID_RE,
+                build_youtube_jump_url,
+                canonical_youtube_url,
+                format_timestamp,
+            )
+
+            vid = payload.get("external_id")
+            if vid and VIDEO_ID_RE.fullmatch(str(vid)):
+                sse_item["source_url"] = canonical_youtube_url(str(vid))
+                sse_item["jump_url"] = build_youtube_jump_url(str(vid), sse_item.get("start_seconds"))
+            if not sse_item["locator"] and sse_item.get("start_seconds") is not None:
+                sse_item["locator"] = format_timestamp(sse_item["start_seconds"])
+            if payload.get("extraction_method"):
+                sse_item["extraction_method"] = str(payload["extraction_method"])
+
+        sources_sse.append(sse_item)
+        if doc_uuid is not None:
+            sources_db.append(
+                {
+                    "document_id": doc_uuid,
+                    "chunk_id": chunk_uuid,
+                    "chunk_index": chunk_index,
+                    "page_number": page_num,
+                    "start_seconds": sse_item.get("start_seconds"),
+                    "end_seconds": sse_item.get("end_seconds"),
+                    "relevance_score": score_value,
+                    "excerpt": cleaned_excerpt,
+                }
+            )
+
+    return AnswerType.document, sources_sse, sources_db
+
 
 @router.get("/", response_model=List[MessageResponse])
 @router.get("", include_in_schema=False, response_model=List[MessageResponse])
 async def get_messages(
     chat_id: str,
     db: AsyncSession = Depends(get_db),
-    current_user: UserProfile = Depends(get_current_user)
+    current_user: UserProfile = Depends(get_current_user),
 ):
     """Get chat history for a specific chat."""
-    # Validate chat ownership
-    result = await db.execute(select(Chat).where(Chat.id == chat_id, Chat.user_id == current_user.id))
+    chat_uuid = _safe_uuid(chat_id)
+    if chat_uuid is None:
+        raise HTTPException(status_code=404, detail="Chat not found")
+
+    result = await db.execute(
+        select(Chat).where(Chat.id == chat_uuid, Chat.user_id == current_user.id)
+    )
     chat = result.scalars().first()
     if not chat:
         raise HTTPException(status_code=404, detail="Chat not found")
 
-    # Fetch messages
     result = await db.execute(
         select(Message)
-        .where(Message.chat_id == chat_id)
+        .where(Message.chat_id == chat_uuid, Message.user_id == current_user.id)
         .options(
             selectinload(Message.sources).selectinload(MessageSource.document),
-            selectinload(Message.feedback)
+            selectinload(Message.feedback),
         )
         .order_by(Message.created_at.asc())
     )
     raw_messages = result.scalars().all()
-    # Filter out empty messages (e.g. from aborted or interrupted generation)
-    messages = [m for m in raw_messages if m.content and m.content.strip()]
-    return messages
+    return [m for m in raw_messages if m.content and m.content.strip()]
+
 
 async def generate_chat_stream(
     db_session_factory,
@@ -108,281 +565,332 @@ async def generate_chat_stream(
     user_id: str,
     query: str,
     history: List[Dict[str, str]],
-    model_override: Optional[str] = None
+    model_override: Optional[str] = None,
 ):
-    """Generator for StreamingResponse."""
-    
+    """Generator for StreamingResponse with per-provider budgeting and first-chunk-safe fallback."""
+    start_time = time.perf_counter()
+
     # 1. Save user message to DB immediately
     async with db_session_factory() as db:
         user_message = Message(
             chat_id=chat_id,
             user_id=user_id,
             role=MessageRole.user,
-            content=query
+            content=query,
         )
         db.add(user_message)
         await db.commit()
 
-    # 2. RAG Pipeline
+    # 2. RAG retrieval + provider routing + streaming
     try:
-        # Embed query and retrieve multi-document chunks
+        summary_mode = is_summary_intent(query)
+        retrieved_chunks: List[Any] = []
         try:
             query_vector = await embed_query(query)
-            
-            # Retrieve chunks across all uploaded documents in this chat
             retrieved_chunks = await retrieve_chunks(
-                user_id=str(user_id), 
-                chat_id=str(chat_id), 
-                query_vector=query_vector, 
-                query=query, 
-                top_k=30
+                user_id=str(user_id),
+                chat_id=str(chat_id),
+                query_vector=query_vector,
+                query=query,
+                top_k=20,
             )
-            
-            # Multi-document fair balancing and generous context window (top_n=15)
-            top_chunks = await rerank_chunks(query=query, chunks=retrieved_chunks, top_n=15)
         except Exception as rag_err:
-            import logging
-            logging.getLogger(__name__).warning(f"RAG retrieval warning, falling back to general knowledge: {rag_err}")
-            top_chunks = []
-        
-        # Fetch user settings for model, temperature & language
-        user_model = "openai/gpt-oss-120b"
+            logger.warning("RAG retrieval warning, falling back to general knowledge: %s", rag_err)
+            retrieved_chunks = []
+
+        # Fetch user settings and conditionally persist validated model override in ONE DB session.
+        user_model = DEFAULT_GROQ_MODEL
         user_temp = 0.2
         user_lang = "en"
+        user_max_tokens: Optional[int] = None
+        override_candidate = str(model_override).strip() if (model_override and str(model_override).strip()) else None
+
         async with db_session_factory() as db:
             from app.models.settings import UserSettings
-            settings_res = await db.execute(select(UserSettings).where(UserSettings.user_id == user_id))
+
+            settings_res = await db.execute(
+                select(UserSettings).where(UserSettings.user_id == user_id)
+            )
             u_settings = settings_res.scalars().first()
             if u_settings:
                 if u_settings.llm_model:
                     user_model = u_settings.llm_model
                 if u_settings.temperature is not None:
                     user_temp = float(u_settings.temperature)
+                if u_settings.max_tokens is not None:
+                    user_max_tokens = int(u_settings.max_tokens)
                 if u_settings.language:
-                    user_lang = u_settings.language.value if hasattr(u_settings.language, 'value') else str(u_settings.language)
+                    user_lang = (
+                        u_settings.language.value
+                        if hasattr(u_settings.language, "value")
+                        else str(u_settings.language)
+                    )
 
-        # If a model override is sent from the chat interface, use it and update user preference
-        if model_override and str(model_override).strip():
-            user_model = str(model_override).strip()
-            try:
-                async with db_session_factory() as db_update:
-                    s_res = await db_update.execute(select(UserSettings).where(UserSettings.user_id == user_id))
-                    u_set = s_res.scalars().first()
-                    if u_set:
-                        u_set.llm_model = user_model
-                        await db_update.commit()
-            except Exception as set_err:
-                import logging
-                logging.getLogger(__name__).warning(f"Could not persist user model selection: {set_err}")
+                if override_candidate:
+                    user_model = override_candidate
+                    if (
+                        override_candidate in MODEL_CONFIG_MAP
+                        or override_candidate.lower() in MODEL_CONFIG_MAP
+                    ) and u_settings.llm_model != override_candidate:
+                        try:
+                            u_settings.llm_model = override_candidate
+                            await db.commit()
+                        except Exception as set_err:
+                            logger.warning("Could not persist user model selection: %s", set_err)
+            elif override_candidate:
+                user_model = override_candidate
 
-        # Allowlist of valid Groq model identifiers on this environment
-        ALLOWED_GROQ_MODELS = {
-            "openai/gpt-oss-120b",
-            "openai/gpt-oss-20b",
-            "qwen/qwen3.6-27b",
-            "qwen/qwen3.8-27b",
-        }
-        # Map legacy/UI model names to valid Groq models
-        GROQ_MODEL_MAP = {
-            # Active native Groq models
-            "openai/gpt-oss-120b": "openai/gpt-oss-120b",
-            "openai/gpt-oss-20b": "openai/gpt-oss-20b",
-            "qwen/qwen3.6-27b": "qwen/qwen3.8-27b",
-            "qwen/qwen3.8-27b": "qwen/qwen3.8-27b",
-            "gpt-oss-120b": "openai/gpt-oss-120b",
-            "gpt-oss-20b": "openai/gpt-oss-20b",
-            "qwen3.8-27b": "qwen/qwen3.8-27b",
-            "claude-sonnet-4.6": "openai/gpt-oss-120b",
-            "claude-opus-4.6": "openai/gpt-oss-120b",
-            # Legacy aliases
-            "llama-3.3-70b-versatile": "openai/gpt-oss-120b",
-            "llama-3.1-8b-instant": "openai/gpt-oss-20b",
-            "deepseek-r1-distill-llama-70b": "qwen/qwen3.8-27b",
-            "gemma2-9b-it": "openai/gpt-oss-20b",
-            "gemma-2-9b-it": "openai/gpt-oss-20b",
-        }
+        primary_provider, primary_model = resolve_model(user_model)
+        attempts = _build_attempt_chain(primary_provider, primary_model)
 
-        # Check if any retrieved chunks actually match the query with meaningful relevance (>= 0.60)
-        # If all chunks are below 0.60, the query is a General Knowledge question (not grounded in documents).
-        RELEVANCE_THRESHOLD = 0.60
-        has_document_match = any(getattr(c, "score", 0.0) >= RELEVANCE_THRESHOLD for c in top_chunks)
-        prompt_chunks = top_chunks if has_document_match else []
+        # Cache budgeted prompt artifacts per (provider, out_max) so fallback re-budgets cleanly.
+        prompt_cache: Dict[Tuple[str, int], Tuple[List[Any], List[Dict[str, str]]]] = {}
 
-        # Build prompt with user language preference
-        messages = build_prompt(query=query, context_chunks=prompt_chunks, history=history, language=user_lang)
-
-        # 3. Stream from selected provider (Gemini or Groq)
-        is_gemini_family = user_model.lower().startswith("gemini")
-        if is_gemini_family:
-            try:
-                from google import genai
-                gemini_client = genai.Client(api_key=settings.GEMINI_API_KEY)
-                gemini_prompt = "\n".join([f"{m['role'].upper()}: {m['content']}" for m in messages])
-                stream = gemini_client.aio.models.generate_content_stream(
-                    model='gemini-3.6-flash',
-                    contents=gemini_prompt
-                )
-            except Exception as gemini_err:
-                import logging
-                logging.getLogger(__name__).warning(f"Gemini API failed ({gemini_err}). Falling back to Groq...")
-                stream = await groq_client.chat.completions.create(
-                    messages=messages,
-                    model="openai/gpt-oss-120b",
-                    temperature=user_temp,
-                    max_tokens=2048,
-                    stream=True
-                )
-        else:
-            resolved_groq_model = GROQ_MODEL_MAP.get(user_model, "openai/gpt-oss-120b")
-            if resolved_groq_model not in ALLOWED_GROQ_MODELS:
-                resolved_groq_model = "openai/gpt-oss-120b"
-
-            try:
-                stream = await groq_client.chat.completions.create(
-                    messages=messages,
-                    model=resolved_groq_model,
-                    temperature=user_temp,
-                    max_tokens=2048,
-                    stream=True
-                )
-            except Exception as groq_err:
-                import logging
-                logging.getLogger(__name__).warning(f"Groq API failed ({groq_err}). Falling back to Gemini Flash...")
-                
-                if not settings.GEMINI_API_KEY:
-                    raise Exception(f"Groq failed ({groq_err}) and no Gemini fallback API key provided.")
-                    
-                from google import genai
-                gemini_client = genai.Client(api_key=settings.GEMINI_API_KEY)
-                gemini_prompt = "\n".join([f"{m['role'].upper()}: {m['content']}" for m in messages])
-                stream = gemini_client.aio.models.generate_content_stream(
-                    model='gemini-3.6-flash',
-                    contents=gemini_prompt
-                )
-
+        async def _prepare_for_provider(
+            provider_name: str,
+            output_budget: int,
+        ) -> Tuple[List[Any], List[Dict[str, str]]]:
+            cache_key = (provider_name, output_budget)
+            if cache_key in prompt_cache:
+                return prompt_cache[cache_key]
+            budget = get_budget(provider_name)
+            selected_chunks = await rerank_chunks(
+                query=query,
+                chunks=retrieved_chunks,
+                top_n=15,
+                context_token_budget=budget.context_max,
+            )
+            prompt_messages, included_chunks = build_prompt_with_chunks(
+                query=query,
+                context_chunks=selected_chunks,
+                history=history,
+                language=user_lang,
+                provider=provider_name,
+                output_tokens=output_budget,
+            )
+            prompt_cache[cache_key] = (included_chunks, prompt_messages)
+            return prompt_cache[cache_key]
 
         full_response = ""
         think_filter = ThinkFilter()
-        
-        # Async generator handles both AsyncGroq and google-genai aio streams
-        async for chunk in stream:
-            # Handle different chunk object structures
-            content = ""
-            if hasattr(chunk, 'text'):
-                content = chunk.text
-            elif hasattr(chunk, 'choices') and chunk.choices and hasattr(chunk.choices[0].delta, 'content'):
-                content = chunk.choices[0].delta.content
-                
-            if content:
-                filtered = think_filter.process(content)
-                if filtered:
-                    full_response += filtered
-                    payload = json.dumps({"type": "token", "text": filtered})
-                    yield f"data: {payload}\n\n"
-                        
-        # Flush any remaining text in the buffer
+        reported_total_tokens: Optional[int] = None
+        used_provider = primary_provider
+        used_model = primary_model
+        used_prompt_chunks: List[Any] = []
+        used_messages: List[Dict[str, str]] = []
+        stream_succeeded = False
+        last_error: Optional[Exception] = None
+        gemini_not_found = False
+
+        for attempt_idx, (provider, model_id, only_if_gemini_404) in enumerate(attempts):
+            if only_if_gemini_404 and not gemini_not_found:
+                continue
+
+            out_max = cap_output_tokens(user_max_tokens, provider, model_id=model_id)
+            prompt_chunks, budgeted_messages = await _prepare_for_provider(provider, out_max)
+            prompt_est = estimate_messages_tokens(budgeted_messages)
+            emitted_any_token = False
+            finish_reason: Optional[str] = None
+
+            try:
+                logger.info(
+                    "llm_attempt chat_id=%s provider=%s model=%s attempt=%d est_prompt_tokens=%d max_output=%d chunks=%d",
+                    chat_id,
+                    provider,
+                    model_id,
+                    attempt_idx + 1,
+                    prompt_est,
+                    out_max,
+                    len(prompt_chunks),
+                )
+
+                if provider == "gemini":
+                    from google.genai import types
+
+                    gemini_client = _get_gemini_client()
+                    sys_inst, contents = _build_gemini_contents(budgeted_messages)
+                    config = types.GenerateContentConfig(
+                        system_instruction=sys_inst,
+                        temperature=user_temp,
+                        max_output_tokens=out_max,
+                    )
+                    stream = gemini_client.aio.models.generate_content_stream(
+                        model=model_id,
+                        contents=contents,
+                        config=config,
+                    )
+                else:
+                    groq_kwargs = _build_groq_kwargs(
+                        model_id=model_id,
+                        messages=budgeted_messages,
+                        temperature=user_temp,
+                        max_tokens=out_max,
+                    )
+                    stream = await groq_client.chat.completions.create(**groq_kwargs)
+
+                stream_iter = stream.__aiter__()
+                try:
+                    first_chunk = await asyncio.wait_for(
+                        stream_iter.__anext__(), timeout=STREAM_CHUNK_TIMEOUT_SECONDS
+                    )
+                except StopAsyncIteration:
+                    raise RuntimeError(f"Empty stream returned by {provider}/{model_id}")
+
+                used_provider = provider
+                used_model = model_id
+                used_prompt_chunks = prompt_chunks
+                used_messages = budgeted_messages
+
+                chunk = first_chunk
+                while True:
+                    chunk_tokens = _extract_chunk_total_tokens(chunk)
+                    if chunk_tokens is not None:
+                        reported_total_tokens = chunk_tokens
+                    fr = _extract_finish_reason(chunk)
+                    if fr:
+                        finish_reason = fr
+
+                    content = _extract_chunk_text(chunk)
+                    if content:
+                        filtered = think_filter.process(content)
+                        if filtered:
+                            emitted_any_token = True
+                            full_response += filtered
+                            payload = json.dumps({"type": "token", "text": filtered})
+                            yield f"data: {payload}\n\n"
+
+                    try:
+                        chunk = await asyncio.wait_for(
+                            stream_iter.__anext__(), timeout=STREAM_CHUNK_TIMEOUT_SECONDS
+                        )
+                    except StopAsyncIteration:
+                        break
+
+                if not emitted_any_token and not think_filter.in_think:
+                    if finish_reason == "length":
+                        logger.warning(
+                            "Provider %s/%s hit finish_reason=length with empty content (max_tokens=%d).",
+                            provider,
+                            model_id,
+                            out_max,
+                        )
+                    raise RuntimeError(f"Stream from {provider}/{model_id} produced zero visible tokens")
+
+                stream_succeeded = True
+                break
+
+            except Exception as exc:
+                last_error = exc
+                if provider == "gemini" and _is_model_not_found_error(exc):
+                    gemini_not_found = True
+                if emitted_any_token:
+                    raise
+                logger.warning(
+                    "LLM attempt failed before first token (provider=%s model=%s): %s. Trying fallback...",
+                    provider,
+                    model_id,
+                    exc,
+                )
+                think_filter = ThinkFilter()
+                full_response = ""
+                reported_total_tokens = None
+
+        if not stream_succeeded:
+            raise RuntimeError(f"All LLM providers failed. Last error: {last_error}")
+
         final_text = think_filter.flush()
         if final_text:
             full_response += final_text
             payload = json.dumps({"type": "token", "text": final_text})
             yield f"data: {payload}\n\n"
-                    
-        # Determine answer type: only 'document' if we actually had relevant document matches
-        answer_type = AnswerType.document if has_document_match else AnswerType.general
 
-        def sanitize_excerpt(text: str, max_length: int = 400) -> str:
-            if not text:
-                return ""
-            # Strip bracketed parser headers: [Page 1 Visual Content & Text: ...], [Uploaded Image Content: ...]
-            cleaned = re.sub(r"^\[(?:Page\s*\d+[^\n\]]*|Image\s*\d+[^\n\]]*|Uploaded\s*Image\s*Content)[^:\n]*:?\s*", "", text, flags=re.IGNORECASE)
-            # Strip markdown headers like ### Verbatim Text Extraction
-            cleaned = re.sub(r"#{1,6}\s*(?:Verbatim\s*Text\s*Extraction|Extracted\s*Text|Visual\s*Diagram\s*Description)[:\s]*\n*", "", cleaned, flags=re.IGNORECASE)
-            # Strip page dividers like --- Page 1 ---
-            cleaned = re.sub(r"^---\s*Page\s*\d+\s*---\s*", "", cleaned, flags=re.IGNORECASE)
-            # Strip decorative logo remarks
-            cleaned = re.sub(r"\(Logo:[^\)]*\)", "", cleaned, flags=re.IGNORECASE)
-            # Clean standalone brackets
-            cleaned = re.sub(r"^\[\s*", "", cleaned)
-            if cleaned.endswith("]"):
-                cleaned = cleaned[:-1].strip()
-            cleaned = cleaned.strip()
-            if len(cleaned) <= max_length:
-                return cleaned
-            # Break cleanly at last space
-            truncated = cleaned[:max_length]
-            last_space = truncated.rfind(" ")
-            if last_space > int(max_length * 0.7):
-                truncated = truncated[:last_space]
-            return truncated.strip() + "..."
+        # 3. Build cited sources strictly from [S#] markers (with conservative fallback)
+        answer_type, sources_sse, sources_db = _build_sources(
+            full_response=full_response,
+            prompt_chunks=used_prompt_chunks,
+            summary_mode=summary_mode,
+        )
 
-        # Construct sources for DB and client: ONLY include chunks meeting the relevance threshold
-        sources_payload = []
-        if has_document_match:
-            for i, chunk in enumerate(top_chunks):
-                score = getattr(chunk, "score", 0.0)
-                if score < RELEVANCE_THRESHOLD:
-                    continue
-                p = chunk.payload
-                raw_text = p.get("text") or p.get("chunk_text") or ""
-                
-                # Extract page number if not already present in payload
-                page_num = p.get("page_number")
-                if page_num is None:
-                    page_match = re.search(r"(?:\[Page\s*|---\s*Page\s*|Page\s*)(\d+)", raw_text, re.IGNORECASE)
-                    if page_match:
-                        try:
-                            page_num = int(page_match.group(1))
-                        except (ValueError, TypeError):
-                            page_num = None
-
-                cleaned_excerpt = sanitize_excerpt(raw_text, max_length=400)
-
-                sources_payload.append({
-                    "document_id": p.get("document_id"),
-                    "filename": p.get("filename") or "Document",
-                    "page_number": page_num,
-                    "excerpt": cleaned_excerpt,
-                    "relevance_score": score
-                })
-
-        # Yield sources payload
-        final_payload = json.dumps({
-            "type": "sources",
-            "done": True,
-            "answer_type": answer_type.value,
-            "sources": sources_payload
-        })
+        final_payload = json.dumps(
+            {
+                "type": "sources",
+                "done": True,
+                "answer_type": answer_type.value,
+                "sources": sources_sse,
+            }
+        )
         yield f"data: {final_payload}\n\n"
-        
-        # Signal end of stream
         yield "data: [DONE]\n\n"
 
-        # 4. Save assistant message and sources to DB, then update chat timestamp
-        from datetime import datetime, timezone
+        # 4. Compute telemetry & persist assistant message + ownership-verified sources
+        response_time_ms = int((time.perf_counter() - start_time) * 1000)
+        if reported_total_tokens and reported_total_tokens > 0:
+            total_tokens = reported_total_tokens
+            token_source = "provider"
+        else:
+            total_tokens = estimate_messages_tokens(used_messages) + estimate_tokens(full_response)
+            token_source = "estimated"
+
+        logger.info(
+            "llm_complete chat_id=%s provider=%s model=%s tokens=%d token_source=%s response_time_ms=%d answer_type=%s sources=%d",
+            chat_id,
+            used_provider,
+            used_model,
+            total_tokens,
+            token_source,
+            response_time_ms,
+            answer_type.value,
+            len(sources_db),
+        )
+
         async with db_session_factory() as db:
             assistant_message = Message(
                 chat_id=chat_id,
                 user_id=user_id,
                 role=MessageRole.assistant,
-                content=full_response.strip() if full_response and full_response.strip() else "*(The model was unable to complete the response. Please try again.)*",
-                answer_type=answer_type
+                content=(
+                    full_response.strip()
+                    if full_response and full_response.strip()
+                    else "*(The model was unable to complete the response. Please try again.)*"
+                ),
+                answer_type=answer_type,
+                tokens=total_tokens,
+                response_time_ms=response_time_ms,
             )
             db.add(assistant_message)
             await db.commit()
             await db.refresh(assistant_message)
 
-            for src in sources_payload:
-                db_source = MessageSource(
-                    message_id=assistant_message.id,
-                    document_id=src["document_id"],
-                    page_number=src["page_number"],
-                    relevance_score=src["relevance_score"],
-                    excerpt=src["excerpt"]
+            if sources_db:
+                candidate_doc_ids = list({src["document_id"] for src in sources_db})
+                owned_docs_res = await db.execute(
+                    select(Document.id).where(
+                        Document.id.in_(candidate_doc_ids),
+                        Document.user_id == user_id,
+                        Document.chat_id == chat_id,
+                    )
                 )
-                db.add(db_source)
+                owned_doc_ids = set(owned_docs_res.scalars().all())
+                for src in sources_db:
+                    if src["document_id"] not in owned_doc_ids:
+                        continue
+                    db.add(
+                        MessageSource(
+                            message_id=assistant_message.id,
+                            document_id=src["document_id"],
+                            chunk_id=src["chunk_id"],
+                            chunk_index=src["chunk_index"],
+                            page_number=src["page_number"],
+                            start_seconds=src["start_seconds"],
+                            end_seconds=src["end_seconds"],
+                            relevance_score=src["relevance_score"],
+                            excerpt=src["excerpt"],
+                        )
+                    )
 
-            # Update chat's last_message_at so sidebar sorts correctly
-            chat_result = await db.execute(select(Chat).where(Chat.id == chat_id))
+            chat_result = await db.execute(
+                select(Chat).where(Chat.id == chat_id, Chat.user_id == user_id)
+            )
             chat_obj = chat_result.scalars().first()
             if chat_obj:
                 chat_obj.last_message_at = datetime.now(timezone.utc)
@@ -397,11 +905,11 @@ async def generate_chat_stream(
             await db.commit()
 
     except Exception as e:
-        import logging
-        logging.getLogger(__name__).error(f"Chat streaming generation error: {e}", exc_info=True)
+        logger.error("Chat streaming generation error: %s", e, exc_info=True)
         safe_error_msg = "An error occurred while generating the response. Please try again."
         error_payload = json.dumps({"error": safe_error_msg})
         yield f"data: {error_payload}\n\n"
+
 
 @router.post("/")
 @router.post("", include_in_schema=False)
@@ -409,51 +917,62 @@ async def stream_chat(
     chat_id: str,
     message_in: MessageCreate,
     db: AsyncSession = Depends(get_db),
-    current_user: UserProfile = Depends(get_current_user)
+    current_user: UserProfile = Depends(get_current_user),
 ):
     """Send a message to a chat and get a streaming response."""
-    # 1. Validate chat ownership
-    result = await db.execute(select(Chat).where(Chat.id == chat_id, Chat.user_id == current_user.id))
+    chat_uuid = _safe_uuid(chat_id)
+    if chat_uuid is None:
+        raise HTTPException(status_code=404, detail="Chat not found")
+
+    result = await db.execute(
+        select(Chat).where(Chat.id == chat_uuid, Chat.user_id == current_user.id)
+    )
     chat = result.scalars().first()
     if not chat:
         raise HTTPException(status_code=404, detail="Chat not found")
 
-    # 2. Fetch history (limit 10)
+    max_msgs = int(getattr(settings, "MAX_MESSAGES_PER_MINUTE_PER_USER", 10))
+    await enforce_rate_limit(
+        user_id=current_user.id,
+        bucket="chat_msg",
+        limit=max_msgs,
+        window_seconds=60,
+        detail=f"Too many messages ({max_msgs} per minute). Please slow down and try again.",
+    )
+
     result = await db.execute(
         select(Message)
-        .where(Message.chat_id == chat_id)
+        .where(Message.chat_id == chat_uuid, Message.user_id == current_user.id)
         .order_by(Message.created_at.desc())
-        .limit(10)
+        .limit(6)
     )
     db_history = result.scalars().all()
-    # Reverse to chronological
     db_history.reverse()
 
     history = [{"role": msg.role.value, "content": msg.content} for msg in db_history]
 
-    # Return SSE Response with proper anti-buffering headers
     return StreamingResponse(
         generate_chat_stream(
             db_session_factory=AsyncSessionLocal,
-            chat_id=chat_id,
+            chat_id=chat_uuid,
             user_id=current_user.id,
             query=message_in.content,
             history=history,
-            model_override=message_in.model
+            model_override=message_in.model,
         ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",
             "Connection": "keep-alive",
-            "X-Accel-Buffering": "no"
-        }
+            "X-Accel-Buffering": "no",
+        },
     )
 
-from pydantic import BaseModel
 
 class FeedbackIn(BaseModel):
     rating: int  # 1 for up, -1 for down, 0 to clear
-    comment: Optional[str] = None
+    comment: Optional[str] = Field(default=None, max_length=2000)
+
 
 @router.post("/{message_id}/feedback")
 async def submit_feedback(
@@ -461,22 +980,37 @@ async def submit_feedback(
     message_id: str,
     feedback_in: FeedbackIn,
     db: AsyncSession = Depends(get_db),
-    current_user: UserProfile = Depends(get_current_user)
+    current_user: UserProfile = Depends(get_current_user),
 ):
     """Save or update thumbs up/down feedback for an assistant message."""
-    # Validate chat ownership
-    chat_res = await db.execute(select(Chat).where(Chat.id == chat_id, Chat.user_id == current_user.id))
+    chat_uuid = _safe_uuid(chat_id)
+    msg_uuid = _safe_uuid(message_id)
+    if chat_uuid is None or msg_uuid is None:
+        raise HTTPException(status_code=404, detail="Message not found")
+
+    chat_res = await db.execute(
+        select(Chat).where(Chat.id == chat_uuid, Chat.user_id == current_user.id)
+    )
     if not chat_res.scalars().first():
         raise HTTPException(status_code=404, detail="Chat not found")
 
-    msg_res = await db.execute(select(Message).where(Message.id == message_id, Message.chat_id == chat_id))
+    msg_res = await db.execute(
+        select(Message).where(
+            Message.id == msg_uuid,
+            Message.chat_id == chat_uuid,
+            Message.user_id == current_user.id,
+        )
+    )
     msg = msg_res.scalars().first()
     if not msg:
         raise HTTPException(status_code=404, detail="Message not found")
 
     from app.models.message import Feedback
+
     fb_res = await db.execute(
-        select(Feedback).where(Feedback.message_id == message_id, Feedback.user_id == current_user.id)
+        select(Feedback).where(
+            Feedback.message_id == msg_uuid, Feedback.user_id == current_user.id
+        )
     )
     existing_fb = fb_res.scalars().first()
 
@@ -494,7 +1028,7 @@ async def submit_feedback(
             message_id=msg.id,
             user_id=current_user.id,
             rating=feedback_in.rating,
-            comment=feedback_in.comment
+            comment=feedback_in.comment,
         )
         db.add(new_fb)
 

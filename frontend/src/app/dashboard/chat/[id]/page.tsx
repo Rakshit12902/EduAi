@@ -475,6 +475,7 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
           disabled={isTyping} 
           initialModel={activeModel}
           onModelChange={handleModelSelect}
+          preferredLanguage={settingsData?.language}
         />
 
         {/* Footer Tagline (from reference 06_42_30 PM) */}

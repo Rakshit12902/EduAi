@@ -40,6 +40,8 @@ class MessageSource(Base):
     message_id = Column(UUID(as_uuid=True), ForeignKey("messages.id", ondelete="CASCADE"), nullable=False, index=True)
     document_id = Column(UUID(as_uuid=True), ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True)
     page_number = Column(Integer, nullable=True)
+    start_seconds = Column(Integer, nullable=True)
+    end_seconds = Column(Integer, nullable=True)
     chunk_id = Column(UUID(as_uuid=True), nullable=True)
     chunk_index = Column(Integer, nullable=True)
     relevance_score = Column(Numeric(5, 4), nullable=True)
@@ -54,6 +56,49 @@ class MessageSource(Base):
     def filename(self) -> Optional[str]:
         if self.document:
             return self.document.filename
+        return None
+
+    @property
+    def source_type(self) -> str:
+        if self.document and getattr(self.document, "source_type", None):
+            return self.document.source_type
+        return "file"
+
+    @property
+    def source_url(self) -> Optional[str]:
+        if self.document and getattr(self.document, "source_type", None) == "youtube":
+            from app.services.youtube_utils import VIDEO_ID_RE, canonical_youtube_url
+
+            ext_id = getattr(self.document, "external_id", None)
+            if ext_id and VIDEO_ID_RE.fullmatch(str(ext_id)):
+                return canonical_youtube_url(str(ext_id))
+        return None
+
+    @property
+    def locator(self) -> Optional[str]:
+        if self.start_seconds is not None:
+            from app.services.youtube_utils import format_timestamp
+
+            return format_timestamp(self.start_seconds)
+        if self.page_number is not None:
+            return f"Page {self.page_number}"
+        return None
+
+    @property
+    def extraction_method(self) -> Optional[str]:
+        if self.document:
+            return getattr(self.document, "extraction_method", None)
+        return None
+
+    @property
+    def jump_url(self) -> Optional[str]:
+        if self.document and getattr(self.document, "source_type", None) == "youtube":
+            from app.services.youtube_utils import build_youtube_jump_url
+
+            return build_youtube_jump_url(
+                getattr(self.document, "external_id", None),
+                self.start_seconds,
+            )
         return None
 
 

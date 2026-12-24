@@ -12,17 +12,160 @@ interface ChatInputProps {
   disabled?: boolean
   initialModel?: string
   onModelChange?: (model: string) => void
+  preferredLanguage?: string
 }
 
-export default function ChatInput({ chatId, onUploadSuccess, onSendMessage, disabled, initialModel, onModelChange }: ChatInputProps) {
+export default function ChatInput({ chatId, onUploadSuccess, onSendMessage, disabled, initialModel, onModelChange, preferredLanguage }: ChatInputProps) {
   const [query, setQuery] = useState('')
   const [selectedModel, setSelectedModel] = useState(initialModel || 'gemini-3.8-flash')
   const [isUploading, setIsUploading] = useState(false)
   const [uploadProgress, setUploadProgress] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [uploadedFiles, setUploadedFiles] = useState<{name: string, id: string, size?: number}[]>([])
+  const [isVideoOpen, setIsVideoOpen] = useState(false)
+  const [videoUrl, setVideoUrl] = useState('')
+  const [includeVisuals, setIncludeVisuals] = useState(false)
+  const [isSubmittingVideo, setIsSubmittingVideo] = useState(false)
+  const [videoStatus, setVideoStatus] = useState<{
+    documentId: string
+    label: string
+    progress: number
+    state: 'running' | 'completed' | 'failed'
+  } | null>(null)
   
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const videoPopoverRef = useRef<HTMLDivElement>(null)
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pollRunIdRef = useRef(0)
+  const isMountedRef = useRef(true)
+
+  useEffect(() => {
+    isMountedRef.current = true
+    pollRunIdRef.current += 1
+    if (pollTimerRef.current) {
+      clearTimeout(pollTimerRef.current)
+      pollTimerRef.current = null
+    }
+    setVideoStatus(null)
+    setIsVideoOpen(false)
+    setIncludeVisuals(false)
+    return () => {
+      isMountedRef.current = false
+      pollRunIdRef.current += 1
+      if (pollTimerRef.current) {
+        clearTimeout(pollTimerRef.current)
+        pollTimerRef.current = null
+      }
+    }
+  }, [chatId])
+
+  useEffect(() => {
+    function handleOutsideClick(event: MouseEvent) {
+      if (videoPopoverRef.current && !videoPopoverRef.current.contains(event.target as Node)) {
+        setIsVideoOpen(false)
+      }
+    }
+    if (isVideoOpen) {
+      document.addEventListener('mousedown', handleOutsideClick)
+    }
+    return () => document.removeEventListener('mousedown', handleOutsideClick)
+  }, [isVideoOpen])
+
+  const pollVideoStatus = async (documentId: string, runId: number, attempt = 0) => {
+    if (!isMountedRef.current || pollRunIdRef.current !== runId || attempt >= 60) return
+    try {
+      const { data: { session } } = await supabase.auth.getSession()
+      if (!session || !isMountedRef.current || pollRunIdRef.current !== runId) return
+
+      const res = await axios.get(
+        `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/documents/${documentId}/status`,
+        { headers: { Authorization: `Bearer ${session.access_token}` } }
+      )
+      if (!isMountedRef.current || pollRunIdRef.current !== runId) return
+
+      const status = res.data?.status
+      const step = res.data?.current_step || 'Indexing video...'
+      const progress = typeof res.data?.progress === 'number' ? res.data.progress : 0
+
+      if (status === 'COMPLETED') {
+        setVideoStatus({ documentId, label: 'Video ready for Q&A', progress: 100, state: 'completed' })
+        if (onUploadSuccess) onUploadSuccess()
+        pollTimerRef.current = setTimeout(() => {
+          if (isMountedRef.current && pollRunIdRef.current === runId) setVideoStatus(null)
+        }, 4000)
+        return
+      }
+      if (status === 'FAILED') {
+        setVideoStatus({
+          documentId,
+          label: typeof res.data?.error === 'string' ? res.data.error : 'Video indexing failed',
+          progress: 0,
+          state: 'failed'
+        })
+        return
+      }
+
+      setVideoStatus({ documentId, label: step, progress, state: 'running' })
+      pollTimerRef.current = setTimeout(() => pollVideoStatus(documentId, runId, attempt + 1), 2000)
+    } catch (pollErr: any) {
+      if (!isMountedRef.current || pollRunIdRef.current !== runId) return
+      const httpStatus = pollErr?.response?.status
+      if (httpStatus === 401 || httpStatus === 403 || httpStatus === 404) {
+        setVideoStatus({ documentId, label: 'Could not check video status', progress: 0, state: 'failed' })
+        return
+      }
+      pollTimerRef.current = setTimeout(() => pollVideoStatus(documentId, runId, attempt + 1), 3000)
+    }
+  }
+
+  const handleAddVideo = async () => {
+    const trimmed = videoUrl.trim()
+    if (!trimmed || isSubmittingVideo) return
+    setIsSubmittingVideo(true)
+    setError(null)
+    pollRunIdRef.current += 1
+    const runId = pollRunIdRef.current
+    if (pollTimerRef.current) {
+      clearTimeout(pollTimerRef.current)
+      pollTimerRef.current = null
+    }
+
+    try {
+      const { data: { session } } = await supabase.auth.getSession()
+      if (!session) throw new Error('No active session')
+
+      const res = await axios.post(
+        `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/chats/${chatId}/videos`,
+        {
+          url: trimmed,
+          include_visuals: includeVisuals,
+          preferred_language: preferredLanguage || 'en',
+        },
+        { headers: { Authorization: `Bearer ${session.access_token}` } }
+      )
+
+      if (!isMountedRef.current || pollRunIdRef.current !== runId) return
+      const docId = res.data?.document_id
+      setVideoUrl('')
+      setIncludeVisuals(false)
+      setIsVideoOpen(false)
+      if (docId) {
+        setVideoStatus({
+          documentId: docId,
+          label: includeVisuals ? 'Preparing AI visual analysis...' : 'Fetching video metadata...',
+          progress: 5,
+          state: 'running'
+        })
+        pollVideoStatus(docId, runId, 0)
+      }
+    } catch (err: any) {
+      if (!isMountedRef.current || pollRunIdRef.current !== runId) return
+      const detail = err?.response?.data?.detail
+      setError(typeof detail === 'string' ? detail : 'Could not add YouTube video')
+    } finally {
+      setIsSubmittingVideo(false)
+    }
+  }
 
   const handleFileUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0]
@@ -181,6 +324,32 @@ export default function ChatInput({ chatId, onUploadSuccess, onSendMessage, disa
         </div>
       )}
 
+      {/* Video Indexing Status Chip */}
+      {videoStatus && (
+        <div className={`flex items-center gap-2 px-3 py-1.5 rounded-full w-fit text-xs font-semibold border shadow-2xs ${
+          videoStatus.state === 'failed'
+            ? 'bg-red-50 dark:bg-red-950/60 border-red-200 dark:border-red-900/50 text-red-700 dark:text-red-300'
+            : videoStatus.state === 'completed'
+            ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
+            : 'bg-sky-50 dark:bg-sky-950/60 border-sky-200 dark:border-sky-800 text-sky-800 dark:text-sky-300'
+        }`}>
+          {videoStatus.state === 'running' && (
+            <div className="w-3 h-3 border-2 border-sky-600 border-t-transparent rounded-full animate-spin shrink-0" />
+          )}
+          <span>{videoStatus.label}{videoStatus.state === 'running' && videoStatus.progress > 0 ? ` (${videoStatus.progress}%)` : ''}</span>
+          {videoStatus.state !== 'running' && (
+            <button
+              type="button"
+              onClick={() => setVideoStatus(null)}
+              className="ml-1 opacity-70 hover:opacity-100 cursor-pointer"
+              title="Dismiss"
+            >
+              ✕
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Uploaded File Previews */}
       {uploadedFiles.length > 0 && (
         <div className="flex flex-wrap gap-2 px-1">
@@ -229,6 +398,80 @@ export default function ChatInput({ chatId, onUploadSuccess, onSendMessage, disa
             <path strokeLinecap="round" strokeLinejoin="round" d="M18.375 12.739l-7.693 7.693a4.5 4.5 0 01-6.364-6.364l10.94-10.94A3 3 0 1119.5 7.373L8.557 18.315a1.5 1.5 0 11-2.121-2.121l9.818-9.818" />
           </svg>
         </button>
+
+        {/* YouTube Video Link Button + Popover */}
+        <div className="relative shrink-0" ref={videoPopoverRef}>
+          <button
+            type="button"
+            onClick={() => setIsVideoOpen(prev => !prev)}
+            disabled={isSubmittingVideo}
+            className={`w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center rounded-full transition-colors disabled:opacity-50 cursor-pointer active:scale-95 ${
+              isVideoOpen
+                ? 'text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/60'
+                : 'text-slate-400 dark:text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+            title="Add YouTube Video"
+          >
+            <svg className="w-4 h-4 sm:w-5 sm:h-5" fill="none" stroke="currentColor" strokeWidth="1.9" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" d="M15.75 10.5l4.72-4.72a.75.75 0 011.28.53v11.38a.75.75 0 01-1.28.53l-4.72-4.72M4.5 18.75h9a2.25 2.25 0 002.25-2.25v-9a2.25 2.25 0 00-2.25-2.25h-9A2.25 2.25 0 002.25 7.5v9a2.25 2.25 0 002.25 2.25z" />
+            </svg>
+          </button>
+
+          {isVideoOpen && (
+            <div className="fixed sm:absolute bottom-20 sm:bottom-full left-3 right-3 sm:left-0 sm:right-auto sm:mb-2 sm:w-80 p-3 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-xl z-50 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-800 dark:text-slate-100">Add YouTube Video</span>
+                <button
+                  type="button"
+                  onClick={() => setIsVideoOpen(false)}
+                  className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-xs cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+              <input
+                type="url"
+                value={videoUrl}
+                onChange={(e) => setVideoUrl(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    handleAddVideo()
+                  }
+                }}
+                placeholder="Paste public YouTube URL"
+                className="w-full px-3 py-2 text-xs rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-emerald-500"
+              />
+              <label className="flex items-start gap-2 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={includeVisuals}
+                  onChange={(e) => setIncludeVisuals(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                />
+                <span className="leading-tight">
+                  Analyze visuals/slides (Beta, &le;45 min)
+                  <span className="block text-[10px] text-slate-400 dark:text-slate-500">
+                    AI notes, not exact captions
+                  </span>
+                </span>
+              </label>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] text-slate-400 dark:text-slate-500">
+                  {includeVisuals ? 'Uses Gemini visual analysis' : 'Indexes public captions with timestamps'}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleAddVideo}
+                  disabled={!videoUrl.trim() || isSubmittingVideo}
+                  className="px-3 py-1.5 rounded-xl bg-[#059669] hover:bg-[#047857] text-white text-xs font-semibold disabled:opacity-40 cursor-pointer transition-colors"
+                >
+                  {isSubmittingVideo ? 'Adding...' : 'Add Video'}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
 
         {/* Text Input */}
         <input

@@ -1,4 +1,5 @@
-import os
+import math
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing import List
 
@@ -38,6 +39,30 @@ class Settings(BaseSettings):
     AWS_REGION: str
     AWS_ACCESS_KEY_ID: str
     AWS_SECRET_ACCESS_KEY: str
+
+    # RAG Configuration
+    RAG_MIN_SCORE: float = Field(default=0.42, ge=0.0, le=1.0)
+
+    # Video Ingestion Configuration (optional; never log YOUTUBE_PROXY_URL)
+    YOUTUBE_PROXY_URL: str = ""
+    MAX_VIDEO_DURATION_SECONDS: int = Field(default=5400, ge=60, le=21600)
+    MAX_GEMINI_VIDEO_DURATION_SECONDS: int = Field(default=2700, ge=60, le=5400)
+    MAX_VIDEOS_PER_HOUR_PER_USER: int = Field(default=10, ge=1, le=200)
+    MAX_VISUAL_VIDEOS_PER_HOUR_PER_USER: int = Field(default=3, ge=1, le=50)
+
+    # Rate Limiting Configuration (Redis-backed when REDIS_URL is set)
+    MAX_MESSAGES_PER_MINUTE_PER_USER: int = Field(default=10, ge=1, le=600)
+    MAX_DOCUMENTS_PER_HOUR_PER_USER: int = Field(default=20, ge=1, le=500)
+
+    @field_validator("RAG_MIN_SCORE", mode="before")
+    @classmethod
+    def _validate_rag_min_score(cls, value):
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return 0.42
+        num = float(value)
+        if not math.isfinite(num):
+            raise ValueError("RAG_MIN_SCORE must be a finite number between 0.0 and 1.0.")
+        return num
 
     model_config = SettingsConfigDict(env_file=".env", case_sensitive=True, extra="ignore")
 

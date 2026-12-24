@@ -5,11 +5,26 @@ import remarkGfm from 'remark-gfm'
 import { supabase } from '@/lib/supabase'
 
 export interface MessageSource {
+  tag?: string
   document_id: string
   filename: string
-  page_number?: string | number
+  source_type?: 'file' | 'youtube' | string
+  source_url?: string | null
+  page_number?: string | number | null
+  start_seconds?: number | null
+  end_seconds?: number | null
+  locator?: string | null
+  jump_url?: string | null
+  extraction_method?: string | null
   excerpt?: string
-  relevance_score?: number
+  relevance_score?: number | null
+}
+
+function getSafeYouTubeUrl(url?: string | null): string | null {
+  if (!url) return null
+  return /^https:\/\/www\.youtube\.com\/watch\?v=[A-Za-z0-9_-]{11}(?:&t=\d+s)?$/.test(url)
+    ? url
+    : null
 }
 
 interface ChatMessageProps {
@@ -114,15 +129,18 @@ export default function ChatMessage({
     .replace(/^⚠️\s*This answer is from general knowledge,?\s*not your uploaded documents\.?\s*/i, '')
     .trim()
 
-  // Filter out low relevance sources (< 60% match) and deduplicate sources by filename & page number
-  const validSources = sources ? sources.filter(s => (s.relevance_score ?? 0) >= 0.60) : []
-  const uniqueSources = validSources.filter((s, idx, self) => 
-    idx === self.findIndex(t => t.filename === s.filename && t.page_number === s.page_number)
+  // Trust backend citation/threshold gating (RAG_MIN_SCORE + [S#] markers); deduplicate by document_id & page/timestamp locator.
+  const validSources = sources ? sources.filter(s => Boolean(s && s.document_id)) : []
+  const uniqueSources = validSources.filter((s, idx, self) =>
+    idx === self.findIndex(t =>
+      t.document_id === s.document_id &&
+      t.page_number === s.page_number &&
+      t.start_seconds === s.start_seconds
+    )
   )
 
   // Badge logic:
-  // An answer is ONLY Grounded in Documents if it actually has valid matching sources (>= 60% match) AND is not marked general.
-  // When there are no valid matching sources, or answer_type is general, it is General Knowledge.
+  // An answer is Grounded in Documents when backend returned cited/matched sources AND answer_type is not general.
   const hasSources = uniqueSources.length > 0
   const isDocumentAnswer = !isUser && hasSources && answer_type !== 'general'
   const isGeneralAnswer = !isUser && (!hasSources || answer_type === 'general')
@@ -226,25 +244,55 @@ export default function ChatMessage({
               {uniqueSources.length > 0 && (
                 <div className="mt-4 space-y-2">
                   {uniqueSources.map((s, idx) => {
-                    const scorePct = s.relevance_score ? Math.round(s.relevance_score * 100) : 67
+                    const isVideo = s.source_type === 'youtube'
+                    const safeJumpUrl = isVideo ? getSafeYouTubeUrl(s.jump_url || s.source_url) : null
+                    const hasScore = s.relevance_score != null && s.relevance_score > 0
+                    const scorePct = hasScore ? Math.round((s.relevance_score as number) * 100) : null
+                    const locatorLabel = s.locator || (s.page_number ? `Page ${s.page_number}` : null)
                     return (
                       <div key={idx} className="p-3 bg-[#f8fafd] dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700/70 rounded-xl flex items-center justify-between gap-3 shadow-2xs">
                         <div className="flex items-center gap-3 min-w-0">
-                          {/* Red PDF Icon */}
-                          <div className="w-8 h-8 rounded-lg bg-[#ef4444] text-white flex items-center justify-center font-black text-[10px] shrink-0 tracking-wider shadow-2xs">
-                            PDF
-                          </div>
+                          {isVideo ? (
+                            <div className="w-8 h-8 rounded-lg bg-[#dc2626] text-white flex items-center justify-center shrink-0 shadow-2xs" title="YouTube Video">
+                              <svg className="w-4 h-4 fill-current translate-x-[1px]" viewBox="0 0 24 24">
+                                <path d="M8 5v14l11-7z" />
+                              </svg>
+                            </div>
+                          ) : (
+                            <div className="w-8 h-8 rounded-lg bg-[#ef4444] text-white flex items-center justify-center font-black text-[10px] shrink-0 tracking-wider shadow-2xs">
+                              PDF
+                            </div>
+                          )}
                           <div className="flex flex-col min-w-0">
                             <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate max-w-[240px] sm:max-w-xs md:max-w-sm">
                               {s.filename}
                             </span>
-                            <div className="flex items-center gap-2 mt-0.5">
-                              <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                                {s.page_number ? `Page ${s.page_number} • Image` : 'Document match'}
-                              </span>
-                              <span className="px-1.5 py-0.2 rounded text-[10px] font-bold bg-[#dcfce7] dark:bg-emerald-950/80 text-[#059669] dark:text-emerald-400 border border-transparent dark:border-emerald-800/50">
-                                {scorePct}% match
-                              </span>
+                            <div className="flex items-center gap-2 mt-0.5 flex-wrap">
+                              {isVideo && safeJumpUrl ? (
+                                <a
+                                  href={safeJumpUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-red-50 dark:bg-red-950/70 text-red-600 dark:text-red-400 border border-red-200/70 dark:border-red-900/50 hover:bg-red-100 dark:hover:bg-red-900/60 transition-colors"
+                                >
+                                  <span>{locatorLabel || 'Watch'}</span>
+                                  <span>↗</span>
+                                </a>
+                              ) : (
+                                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  {locatorLabel || 'Document match'}
+                                </span>
+                              )}
+                              {scorePct !== null && (
+                                <span className="px-1.5 py-0.2 rounded text-[10px] font-bold bg-[#dcfce7] dark:bg-emerald-950/80 text-[#059669] dark:text-emerald-400 border border-transparent dark:border-emerald-800/50">
+                                  {scorePct}% match
+                                </span>
+                              )}
+                              {isVideo && s.extraction_method === 'gemini_video' && (
+                                <span className="px-1.5 py-0.2 rounded text-[10px] font-semibold bg-amber-50 dark:bg-amber-950/70 text-amber-700 dark:text-amber-300 border border-amber-200/70 dark:border-amber-800/50">
+                                  AI notes
+                                </span>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -283,15 +331,29 @@ export default function ChatMessage({
                             {activeExcerpt.filename || 'Referenced Document'}
                           </span>
 
-                          {activeExcerpt.page_number && (
+                          {activeExcerpt.source_type === 'youtube' && getSafeYouTubeUrl(activeExcerpt.jump_url || activeExcerpt.source_url) ? (
+                            <a
+                              href={getSafeYouTubeUrl(activeExcerpt.jump_url || activeExcerpt.source_url) as string}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-red-50 dark:bg-red-950/70 text-red-600 dark:text-red-400 hover:bg-red-100 transition-colors"
+                            >
+                              {activeExcerpt.locator || 'Watch'} ↗
+                            </a>
+                          ) : activeExcerpt.page_number ? (
                             <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-200/70 dark:bg-slate-700/80 text-slate-700 dark:text-slate-300">
                               Page {activeExcerpt.page_number}
                             </span>
-                          )}
+                          ) : null}
 
-                          {activeExcerpt.relevance_score != null && (
+                          {activeExcerpt.relevance_score != null && activeExcerpt.relevance_score > 0 && (
                             <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-100/80 dark:bg-emerald-950/70 text-[#059669] dark:text-emerald-400">
                               {Math.round(activeExcerpt.relevance_score * 100)}% match
+                            </span>
+                          )}
+                          {activeExcerpt.source_type === 'youtube' && activeExcerpt.extraction_method === 'gemini_video' && (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 dark:bg-amber-950/70 text-amber-700 dark:text-amber-300">
+                              AI notes
                             </span>
                           )}
                         </div>
