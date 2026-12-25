@@ -384,12 +384,11 @@ def _extract_transcript_tiered(
             raise _NoCaptionsError("No captions were found for this video.") from None
         if isinstance(tier1_err, AgeRestricted):
             raise ValueError("Age-restricted videos are not supported.") from None
-        if isinstance(tier1_err, (VideoUnavailable, VideoUnplayable)):
-            raise ValueError("This video is unavailable or private.") from None
         if isinstance(tier1_err, ValueError):
             raise
 
-        if not _is_proxy_retryable_error(tier1_err):
+        is_unavailable = isinstance(tier1_err, (VideoUnavailable, VideoUnplayable))
+        if not is_unavailable and not _is_proxy_retryable_error(tier1_err):
             raise
 
         proxy_url = None
@@ -400,6 +399,13 @@ def _extract_transcript_tiered(
             proxy_url = None
 
         if not proxy_url:
+            if is_unavailable:
+                logger.warning(
+                    "YouTube video fetch failed for video_id=%s (%s) and no YOUTUBE_PROXY_URL set.",
+                    video_id,
+                    type(tier1_err).__name__,
+                )
+                raise ValueError("This video is unavailable or private.") from None
             logger.warning(
                 "YouTube transcript blocked/failed for video_id=%s (%s) and no YOUTUBE_PROXY_URL set.",
                 video_id,
@@ -409,6 +415,13 @@ def _extract_transcript_tiered(
                 "YouTube temporarily blocked transcript access from this server. "
                 "Please try again later."
             ) from None
+
+        if is_unavailable:
+            logger.info(
+                "YouTube Tier 1 returned %s for video_id=%s; retrying via Tier 2 proxy.",
+                type(tier1_err).__name__,
+                video_id,
+            )
 
         try:
             snippets, lang_code = _fetch_transcript_with_api(
@@ -423,7 +436,12 @@ def _extract_transcript_tiered(
             raise _NoCaptionsError("No captions were found for this video.") from None
         except AgeRestricted:
             raise ValueError("Age-restricted videos are not supported.") from None
-        except (VideoUnavailable, VideoUnplayable):
+        except (VideoUnavailable, VideoUnplayable) as unavail_err:
+            logger.warning(
+                "Tier 2 proxy also failed for video_id=%s (%s).",
+                video_id,
+                type(unavail_err).__name__,
+            )
             raise ValueError("This video is unavailable or private.") from None
         except ValueError as val_err:
             if _is_allowlisted_error(str(val_err).strip()):

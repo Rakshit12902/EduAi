@@ -66,24 +66,33 @@ def _scrub_credentials(text: str) -> str:
     return _CREDENTIAL_URL_RE.sub("://[REDACTED]@", text or "")
 
 
+_SSL_CERT_NONE_RE = re.compile(r"([?&]ssl_cert_reqs=)CERT_NONE(?=&|$)", re.IGNORECASE)
+
+
+def _normalize_redis_url(raw_url: str) -> str:
+    """Normalize uppercase ?ssl_cert_reqs=CERT_NONE to lowercase 'none' for redis==5.0.6."""
+    return _SSL_CERT_NONE_RE.sub(r"\1none", raw_url)
+
+
 def _get_redis_client() -> Optional[Any]:
     """Lazily initialize an async Redis client with short timeouts (never logs URL)."""
     global _redis_client, _redis_url_cache
     raw_url = (getattr(settings, "REDIS_URL", "") or "").strip()
     if not raw_url:
         return None
-    if _redis_client is not None and _redis_url_cache == raw_url:
+    norm_url = _normalize_redis_url(raw_url)
+    if _redis_client is not None and _redis_url_cache == norm_url:
         return _redis_client
     try:
         import redis.asyncio as aioredis
 
         _redis_client = aioredis.from_url(
-            raw_url,
+            norm_url,
             socket_connect_timeout=REDIS_TIMEOUT_SECONDS,
             socket_timeout=REDIS_TIMEOUT_SECONDS,
             decode_responses=True,
         )
-        _redis_url_cache = raw_url
+        _redis_url_cache = norm_url
         return _redis_client
     except Exception as exc:
         logger.warning(
