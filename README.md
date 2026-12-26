@@ -4,11 +4,11 @@
   <br />
   <a href="https://edu-ai-omega-roan.vercel.app/">
     <img src="https://raw.githubusercontent.com/andreasbm/readme-template/master/assets/star.gif" width="30" height="30" />
-    <img src="https://readme-typing-svg.demolab.com?font=Outfit&weight=700&size=36&duration=3000&pause=1000&color=6366F1&center=true&vCenter=true&width=600&height=70&lines=EduAI+%E2%80%94+RAG+Teaching+Assistant;Grounded+Document+AI+Workspace;Groq+%2B+Gemini+2.0+Dual+Engine;Qdrant+3072-Dim+Vector+Search" alt="EduAI Typing Header" />
+    <img src="https://readme-typing-svg.demolab.com?font=Outfit&weight=700&size=36&duration=3000&pause=1000&color=6366F1&center=true&vCenter=true&width=640&height=70&lines=EduAI+%E2%80%94+RAG+Teaching+Assistant;PDFs+%2B+YouTube+Video+Q%26A;Groq+LPU+%2B+Gemini+3.8%2F3.6+Dual+Engine;Qdrant+3072-Dim+Vector+Search" alt="EduAI Typing Header" />
   </a>
 
   <p align="center">
-    <b>A next-generation, document-grounded AI learning platform designed to eliminate hallucinations using high-speed vector RAG, verifiable citations, and real-time SSE streaming.</b>
+    <b>A document- and video-grounded AI learning workspace designed to eliminate hallucinations using token-budgeted vector RAG, verifiable page/timestamp citations, sliding-window rate limiting, and real-time SSE streaming.</b>
   </p>
 
   <p align="center">
@@ -27,8 +27,9 @@
     <img src="https://img.shields.io/badge/FastAPI_0.111-005571?style=for-the-badge&logo=fastapi&logoColor=white" alt="FastAPI" />
     <img src="https://img.shields.io/badge/Supabase-3ECF8E?style=for-the-badge&logo=supabase&logoColor=white" alt="Supabase" />
     <img src="https://img.shields.io/badge/Qdrant_Vector_DB-C4342E?style=for-the-badge&logo=qdrant&logoColor=white" alt="Qdrant" />
+    <img src="https://img.shields.io/badge/Redis-DC382D?style=for-the-badge&logo=redis&logoColor=white" alt="Redis" />
     <img src="https://img.shields.io/badge/Groq_LPU-FF6C37?style=for-the-badge" alt="Groq" />
-    <img src="https://img.shields.io/badge/Gemini_2.0_Flash-4285F4?style=for-the-badge&logo=google&logoColor=white" alt="Gemini" />
+    <img src="https://img.shields.io/badge/Gemini_3.8_&_3.6_Flash-4285F4?style=for-the-badge&logo=google&logoColor=white" alt="Gemini" />
     <img src="https://img.shields.io/badge/Tailwind_v4-38B2AC?style=for-the-badge&logo=tailwind-css&logoColor=white" alt="TailwindCSS" />
   </p>
 
@@ -47,19 +48,19 @@
     <td width="50%" valign="top">
       <h4>❌ Standard AI Chatbots</h4>
       <ul>
-        <li><b>Hallucinates facts</b> when asked about syllabus notes or textbook details.</li>
-        <li>No source transparency or page verification.</li>
-        <li>Generic static UI without personal theme styling.</li>
+        <li><b>Hallucinates facts</b> when asked about syllabus notes, textbook pages, or lecture videos.</li>
+        <li>No source transparency, page verification, or video timestamp jump links.</li>
+        <li>Unbounded prompts hit API rate limits quickly on free/low-tier models.</li>
         <li>Single-point-of-failure LLM API dependence.</li>
       </ul>
     </td>
     <td width="50%" valign="top">
       <h4>⚡ EduAI Platform</h4>
       <ul>
-        <li><b>100% Grounded Context</b>: Strictly cites pages & percentage match scores.</li>
-        <li><b>Interactive Source Cards</b>: Instant text excerpt popover modals.</li>
-        <li><b>Material Design 3 Theme Engine</b>: Dynamic color accent customization.</li>
-        <li><b>Dual-LLM Fault Tolerance</b>: Groq LPU with automatic Gemini 2.0 Flash fallback.</li>
+        <li><b>Verified Grounded Context</b>: Inline <code>[S#]</code> citations mapped to real <code>Page N</code> numbers and clickable YouTube <code>MM:SS ↗</code> jump links.</li>
+        <li><b>Unified Docs + Video Workspace</b>: Query PDFs, DOCX, images, and YouTube lectures together in one chat.</li>
+        <li><b>Token-Budgeted RAG</b>: Compact static prompt, recent-turn history trimming, and reading-order sorting keep payloads lean.</li>
+        <li><b>Dual-LLM Fault Tolerance</b>: Bidirectional first-chunk-safe failover between Groq LPU and Google Gemini Flash.</li>
       </ul>
     </td>
   </tr>
@@ -73,40 +74,41 @@
   <tr>
     <td width="50%" valign="top">
       <h3>💬 Workspace Chat & Stream Engine</h3>
-      <p>Start asking questions right from the main dashboard. EduAI extracts the first 5 words of your question to automatically generate workspace titles, streaming tokens in real time via Server-Sent Events (SSE).</p>
+      <p>Start asking questions right from the dashboard. EduAI streams answers in real time via Server-Sent Events (SSE) with responsive mobile sticky navigation and per-chat model selection.</p>
       <ul>
-        <li><b>Token-by-Token SSE Stream</b></li>
-        <li><b>Reasoning Tag Filter</b> (Strips <code>&lt;think&gt;...&lt;/think&gt;</code>)</li>
-        <li><b>Action Toolbar</b>: Copy, Edit, Regenerate, Thumbs Rating</li>
+        <li><b>Token-by-Token SSE Stream</b> with 30s chunk timeout</li>
+        <li><b>Reasoning Tag Filter</b> (strips <code>&lt;think&gt;...&lt;/think&gt;</code>) + Groq <code>reasoning_effort</code> guards</li>
+        <li><b>First-Chunk-Safe Provider Fallback</b> (Groq ↔ Gemini)</li>
+        <li><b>Action Toolbar</b>: Copy, Regenerate, Thumbs Rating</li>
       </ul>
     </td>
     <td width="50%" valign="top">
-      <h3>📄 Document RAG & Vector Pipeline</h3>
-      <p>Drag and drop PDFs, Markdown, TXT files, or images into chat workspaces. EduAI parses text with PyMuPDF, chunks content, generates 3072-dimensional embeddings, and indexes them into Qdrant Cloud.</p>
+      <h3>📄 Document RAG & Smart Vision OCR</h3>
+      <p>Upload PDFs, DOCX, Markdown, TXT files, or images into chat workspaces. EduAI extracts per-page text with PyMuPDF, runs deduplicated Gemini Vision OCR only where needed, and indexes 3072-dim vectors into Qdrant Cloud.</p>
       <ul>
-        <li><b>PyMuPDF & LangChain Text Splitters</b></li>
-        <li><b>Google <code>gemini-embedding-001</code> Vectors</b></li>
-        <li><b>Multi-Tenant User & Workspace Metadata Filters</b></li>
+        <li><b>Per-Page Tracking</b> (<code>1000/120</code> chunks with real <code>page_number</code>)</li>
+        <li><b>Smart Vision Gate</b>: Scanned pages (<code>&lt;50 chars</code>) &amp; SHA-256 deduplicated diagrams</li>
+        <li><b>Summary Intent Sampling</b>: Evenly samples <code>0%→100%</code> across long docs</li>
       </ul>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>🎯 Transparent Citation Badges</h3>
-      <p>Answers are tagged with clear visual status indicators:</p>
+      <h3>🎥 Tiered YouTube Video Q&A</h3>
+      <p>Paste any public YouTube URL into chat to ask questions across spoken explanations, slides, and timestamps without downloading video blobs to S3 or Render.</p>
       <ul>
-        <li>🟢 <code>Grounded in your documents</code> ($\ge 60\%$ relevance match)</li>
-        <li>🟡 <code>General Knowledge</code> (No matching documents found)</li>
-        <li><b>Interactive Source Cards</b>: View page numbers, match percentage, and click to reveal raw document excerpt popovers.</li>
+        <li><b>Tier 0 — Supadata API</b> (optional <code>SUPADATA_API_KEY</code>): fast verbatim timestamped captions</li>
+        <li><b>Tier 1/2 — <code>youtube-transcript-api</code></b> (direct + optional <code>YOUTUBE_PROXY_URL</code>)</li>
+        <li><b>Tier 3 — Auto Gemini Fallback</b> (<code>≤30 min</code>): automatic <code>503</code>-retried AI study notes when captions are missing or server IP is blocked, plus opt-in <i>Slides &amp; visuals</i> toggle</li>
       </ul>
     </td>
     <td width="50%" valign="top">
-      <h3>🎨 Custom Appearance & Accent Engine</h3>
-      <p>Personalize your AI workspace to suit your focus aesthetic:</p>
+      <h3>🎯 Citations, Security & Rate Limiting</h3>
+      <p>Built for multi-tenant isolation and free/starter cloud reliability:</p>
       <ul>
-        <li><b>Theme Sync</b>: Light Mode, Dark Mode, or System Sync</li>
-        <li><b>Accent Themes</b>: Emerald Green, Teal, Sky Blue, Royal Violet</li>
-        <li><b>LLM Selection</b>: Qwen 3.6 27B, GPT-OSS 120B, or GPT-OSS 20B</li>
+        <li>🟢 <b>Grounded Citations</b>: Real <code>Page N</code>, clickable <code>MM:SS ↗</code> YouTube deep links, and <code>AI notes</code> indicator when Gemini extracted visuals</li>
+        <li>🟡 <b>General Knowledge</b>: Cleanly labeled when no source excerpts match</li>
+        <li>🛡️ <b>Sliding-Window Redis Limiter</b>: Atomic Lua scripts with 30s fail-open circuit breaker + SSRF/XXE/decompression-bomb guards</li>
       </ul>
     </td>
   </tr>
@@ -133,66 +135,83 @@ EduAI features a Material Design 3 theme system synced across PostgreSQL user se
 flowchart TB
     subgraph Client ["Frontend (Next.js 16 App Router / Vercel)"]
         UI["React 19 Dashboard & Chat UI"]
+        ModelSel["ModelSelector (Gemini 3.8/3.6 + Groq)"]
         Query["TanStack React Query v5"]
         Theme["Material 3 Theme Context"]
     end
 
-    subgraph AuthDB ["Authentication & State (Supabase)"]
+    subgraph AuthDB ["Auth, State & Rate Limiting"]
         SupabaseAuth["Supabase Auth (JWT)"]
-        Postgres["PostgreSQL Database (AsyncPG / SQLAlchemy)"]
+        Postgres["PostgreSQL (AsyncPG / SQLAlchemy + Alembic)"]
+        Redis["Redis (Atomic Sliding-Window Rate Limiter)"]
     end
 
     subgraph Backend ["Backend API Engine (FastAPI / Render Docker)"]
         API["FastAPI REST & SSE Router"]
         JWTVerify["python-jose JWT Middleware"]
-        Worker["FastAPI Background Task Worker"]
+        DocWorker["Document Worker (PyMuPDF + Smart Vision)"]
+        VidWorker["Video Worker (Supadata -> yt-transcript -> Gemini)"]
+        Budget["TokenBudget & History Trimmer"]
         RAG["RAG Service Engine"]
     end
 
-    subgraph StorageVector ["Vector Cloud & S3"]
-        S3["AWS S3 Bucket (Raw Files)"]
+    subgraph StorageVector ["Cloud Storage & Vector DB"]
+        S3["AWS S3 Bucket (Documents Only)"]
         Qdrant["Qdrant Cloud (3072-dim Vector DB)"]
     end
 
-    subgraph AI ["AI Inference & Embedding Services"]
-        Groq["Groq LPU API (Qwen 3.6 27B / GPT-OSS)"]
-        Gemini["Google Gemini 2.0 Flash & Gemini Embedding"]
+    subgraph AI ["AI Inference, Captions & Embeddings"]
+        Groq["Groq LPU (GPT-OSS 120B/20B, Qwen 3.8 27B)"]
+        Gemini["Google Gemini 3.8/3.6 Flash & Embedding-001"]
+        Supadata["Supadata Transcript API (Optional Tier 0)"]
     end
 
     UI -->|JWT Auth Header| API
+    UI <--> ModelSel
     UI <-->|Auth Tokens| SupabaseAuth
     UI <--> Theme
     API -->|Validate Token| JWTVerify
+    API <-->|Rate Check| Redis
     API <-->|SQL Queries| Postgres
-    API -->|Upload Document| Worker
-    Worker -->|Upload PDF| S3
-    Worker -->|Embed Batch| Gemini
-    Worker -->|Upsert Points| Qdrant
-    API -->|Query Vector Search| RAG
-    RAG <-->|Retrieve Top Chunks| Qdrant
-    RAG -->|Stream LLM Response| Groq
-    Groq -.->|Fallback on Error| Gemini
-    API -->|SSE Token Stream| UI
+    API -->|Upload File| DocWorker
+    API -->|Add YouTube URL| VidWorker
+    DocWorker -->|Save File| S3
+    VidWorker -.->|Optional Captions| Supadata
+    VidWorker -.->|Visual / Auto Fallback| Gemini
+    DocWorker -->|Embed Batch| Gemini
+    VidWorker -->|Embed Batch| Gemini
+    DocWorker -->|Upsert Points| Qdrant
+    VidWorker -->|Upsert Points| Qdrant
+    API -->|Query + Budget| RAG
+    RAG <--> Budget
+    RAG <-->|Search / Summary Sample| Qdrant
+    RAG -->|Stream Response| Groq
+    RAG -->|Stream Response| Gemini
+    Groq -.->|First-Chunk Fallback| Gemini
+    API -->|SSE Tokens + Sources| UI
 ```
 
 ---
 
-## 📊 RAG Ingestion Pipeline (Step-by-Step)
+## 📊 Unified Document & Video Ingestion Pipeline
 
 ```text
- 1. Document Upload
-    └─► PDF / TXT / Image dropped into Chat Workspace
- 2. Cloud Storage
-    └─► File saved to AWS S3 (/documents/{user_id}/{chat_id}/{doc_id}/{filename})
- 3. Async Background Worker (FastAPI BackgroundTasks)
-    └─► PyMuPDF extracts text per page
-    └─► LangChain RecursiveCharacterTextSplitter creates ~1000 char chunks
- 4. Vector Embedding Generation
-    └─► Batches of 50 text chunks embedded via Google `gemini-embedding-001` (3072 dims)
- 5. Vector Indexing
-    └─► PointStruct vectors upserted to Qdrant Cloud with metadata (`user_id`, `chat_id`, `document_id`)
- 6. Retrieval & Answer Generation
-    └─► User query vectorized ──► Qdrant Hybrid Search ──► Groq/Gemini SSE Streaming with Citation Cards
+ 1. Source Input
+    ├─► File Upload: PDF / DOCX / TXT / MD / Image ──► AWS S3 + Document (status=QUEUED)
+    └─► YouTube URL: Validated (no playlists/live/SSRF) ──► Document (source_type="youtube", status=QUEUED)
+ 2. Async Extraction Worker (FastAPI BackgroundTasks + startup stale-job recovery)
+    ├─► Documents: PyMuPDF per-page units + Smart Vision OCR (scanned pages & large deduped diagrams)
+    └─► YouTube:
+         • Tier 0: Supadata API (mode=native verbatim captions, if SUPADATA_API_KEY set)
+         • Tier 1/2: youtube-transcript-api (direct + optional YOUTUBE_PROXY_URL)
+         • Tier 3: Auto Gemini Flash fallback (<= 30 min, 503-retried) when no captions / server IP blocked
+ 3. Unit-Aware Chunking & Embedding
+    ├─► Docs: ~1000-char chunks (120 overlap) preserving real `page_number` & `locator="Page N"`
+    ├─► Videos: Timestamped windows (~1050 chars ASCII / ~450 chars non-ASCII) preserving `start_seconds`/`end_seconds` & `MM:SS`
+    └─► Batched `gemini-embedding-001` (3072-dim) ──► Qdrant Cloud + PostgreSQL `document_chunks`
+ 4. Retrieval, Token Budgeting & Streaming
+    └─► Query ──► Summary-mode sampling OR Qdrant similarity search ──► Reading-order sort
+        ──► Per-provider `TokenBudget` ──► Groq / Gemini SSE stream with `[S#]` citation verification
 ```
 
 ---
@@ -201,14 +220,16 @@ flowchart TB
 
 | Component | Choice | Why This Technology? |
 | :--- | :--- | :--- |
-| **Frontend Framework** | **Next.js 16 (React 19)** | App Router, Turbopack, and server components deliver lightning-fast initial load times. |
-| **State Management** | **TanStack Query v5** | Provides seamless async state management, automatic query caching, and UI refetching. |
-| **API Framework** | **FastAPI (Python 3.11)** | High-performance async Python framework with native OpenAPI schema generation. |
-| **Database ORM** | **SQLAlchemy 2.0 + AsyncPG** | Pure asynchronous PostgreSQL database driver for non-blocking I/O operations. |
-| **Vector Database** | **Qdrant Cloud** | High-performance vector similarity search with rich JSON payload metadata filtering. |
-| **LLM Inference** | **Groq LPU & Gemini 2.0** | Ultra-low latency token generation with instant fallback redundancy for 100% uptime. |
-| **Embedding Engine** | **Google Gemini Embedding** | 3072-dimensional cloud embeddings keeping RAM footprint under **150MB** for free cloud hosting. |
-| **Cloud Infrastructure** | **Vercel & Render Docker** | Global CDN frontend hosting paired with containerized backend environment. |
+| **Frontend Framework** | **Next.js 16 (React 19)** | App Router, Turbopack, and responsive client streaming UI. |
+| **State Management** | **TanStack Query v5** | Async state management, query caching, and workspace sync. |
+| **API Framework** | **FastAPI (Python 3.11)** | High-performance async REST + SSE streaming with OpenAPI schemas. |
+| **Database & Migrations** | **SQLAlchemy 2.0 + AsyncPG + Alembic** | Non-blocking PostgreSQL queries with versioned schema migrations. |
+| **Rate Limiting** | **Redis (Atomic Lua Sliding Window)** | Prevents burst abuse with a 30s fail-open cooldown circuit breaker. |
+| **Vector Database** | **Qdrant Cloud** | 3072-dim vector similarity search with multi-tenant `user_id`/`chat_id` filtering. |
+| **LLM Inference** | **Groq LPU & Gemini 3.8 / 3.6 Flash** | Fast reasoning (`GPT-OSS 120B/20B`, `Qwen 3.8 27B`) + multimodal Gemini Flash with automatic failover. |
+| **Video Transcripts** | **Supadata + `youtube-transcript-api` + Gemini** | Fast verbatim captions when available, automatic Gemini notes fallback when blocked or uncaptioned. |
+| **Embedding Engine** | **Google `gemini-embedding-001`** | Cloud 3072-dim embeddings keeping backend RAM low for container hosting. |
+| **Cloud Infrastructure** | **Vercel & Render Docker** | Global edge frontend paired with Dockerized FastAPI backend. |
 
 ---
 
@@ -227,9 +248,9 @@ c:/aidost/
 │   │   │   ├── register/                  # Registration Flow
 │   │   │   └── reset-password/            # Password Reset Flow
 │   │   ├── components/                    # Component Architecture
-│   │   │   ├── chat/                      # ChatInput, ChatMessage, NewChatModal
+│   │   │   ├── chat/                      # ChatInput, ChatMessage, ModelSelector, NewChatModal
 │   │   │   ├── dashboard/                 # DocumentUploadZone
-│   │   │   ├── layout/                    # Sidebar (Collapsible M3 Navigation)
+│   │   │   ├── layout/                    # Sidebar, SidebarContext, UserMenu
 │   │   │   └── theme/                     # ThemeProvider & Accent Color Context
 │   │   └── lib/                           # Supabase Client & Axios Configuration
 │   ├── package.json
@@ -237,12 +258,14 @@ c:/aidost/
 │
 ├── backend/                               # FastAPI Python Backend
 │   ├── app/
-│   │   ├── api/                           # REST & SSE Controllers (chats, documents, messages, settings)
-│   │   ├── core/                          # AWS S3, Supabase Auth, Config, Qdrant, RAG Engine
+│   │   ├── api/                           # REST & SSE Controllers (chats, documents, videos, messages, settings)
+│   │   ├── core/                          # AWS S3, Supabase Auth, Config, Qdrant, RAG, TokenBudget, RateLimiter
 │   │   ├── db/                            # Async Engine & async_sessionmaker Setup
-│   │   ├── models/                        # SQLAlchemy Models (Chat, Message, Settings, User)
-│   │   └── schemas/                       # Pydantic Schemas
-│   ├── alembic/                           # Schema Migrations
+│   │   ├── models/                        # SQLAlchemy Models (Chat, Document, Message, Settings, User)
+│   │   ├── schemas/                       # Pydantic Schemas
+│   │   └── services/                      # Document & Video Parsers/Workers, YouTube Utils
+│   ├── alembic/                           # Schema Migrations (incl. video source columns)
+│   ├── scripts/                           # CLI diagnostics (probe_youtube_transcript.py)
 │   ├── Dockerfile                         # Production Dockerfile
 │   └── requirements.txt                   # Strictly Pinned Python Dependencies
 │
@@ -309,7 +332,7 @@ GROQ_API_KEY="gsk_your_groq_key"
 GEMINI_API_KEY="your_google_gemini_api_key"
 
 # Vector Database (Qdrant Cloud)
-QDRANT_URL="https://your-cluster.qdrant.tech:6333"
+QDRANT_URL="https://your-cluster.aws.cloud.qdrant.io:6333"
 QDRANT_API_KEY="your_qdrant_api_key"
 
 # Storage (AWS S3)
@@ -317,6 +340,20 @@ AWS_BUCKET_NAME="eduai-documents"
 AWS_REGION="ap-south-1"
 AWS_ACCESS_KEY_ID="AKIA..."
 AWS_SECRET_ACCESS_KEY="secret..."
+
+# Redis Rate Limiting (Optional — fails open when unset/unreachable)
+REDIS_URL="rediss://default:token@your-redis-host:6379"
+
+# YouTube Transcript & RAG Tuning (Optional)
+SUPADATA_API_KEY="sd_your_supadata_api_key"
+YOUTUBE_PROXY_URL=""
+RAG_MIN_SCORE="0.42"
+MAX_VIDEO_DURATION_SECONDS="5400"
+MAX_GEMINI_VIDEO_DURATION_SECONDS="1800"
+MAX_MESSAGES_PER_MINUTE_PER_USER="10"
+MAX_DOCUMENTS_PER_HOUR_PER_USER="20"
+MAX_VIDEOS_PER_HOUR_PER_USER="10"
+MAX_VISUAL_VIDEOS_PER_HOUR_PER_USER="3"
 ```
 </details>
 
@@ -329,20 +366,22 @@ AWS_SECRET_ACCESS_KEY="secret..."
 | `GET` | `/health` | Server health check endpoint | ❌ |
 | `GET` | `/api/v1/chats/` | List user chat sessions | 🔒 Yes |
 | `POST` | `/api/v1/chats/` | Create a new chat session | 🔒 Yes |
-| `DELETE` | `/api/v1/chats/{chat_id}` | Delete chat session & documents | 🔒 Yes |
-| `GET` | `/api/v1/chats/{chat_id}/messages/` | Get chat message history | 🔒 Yes |
-| `POST` | `/api/v1/chats/{chat_id}/messages/` | Stream AI response via SSE | 🔒 Yes |
-| `POST` | `/api/v1/chats/{chat_id}/documents` | Upload PDF/Doc for RAG indexing | 🔒 Yes |
-| `GET` | `/api/v1/documents/{doc_id}/status` | Poll background indexing job progress | 🔒 Yes |
+| `DELETE` | `/api/v1/chats/{chat_id}` | Delete chat session, S3 objects & Qdrant vectors | 🔒 Yes |
+| `GET` | `/api/v1/chats/{chat_id}/messages/` | Get chat message history & sources | 🔒 Yes |
+| `POST` | `/api/v1/chats/{chat_id}/messages/` | Stream AI response via SSE (rate-limited) | 🔒 Yes |
+| `POST` | `/api/v1/chats/{chat_id}/messages/{message_id}/feedback` | Submit thumbs up/down feedback | 🔒 Yes |
+| `POST` | `/api/v1/chats/{chat_id}/documents` | Upload PDF/Doc/Image for RAG indexing | 🔒 Yes |
+| `POST` | `/api/v1/chats/{chat_id}/videos` | Queue public YouTube URL for transcript/visual indexing | 🔒 Yes |
+| `GET` | `/api/v1/documents/{doc_id}/status` | Poll background document/video indexing progress | 🔒 Yes |
 | `GET` | `/api/v1/settings/` | Get user theme & LLM settings | 🔒 Yes |
-| `PATCH` | `/api/v1/settings/` | Update theme, accent color, or model | 🔒 Yes |
+| `PATCH` | `/api/v1/settings/` | Update theme, accent color, language, or model | 🔒 Yes |
 
 ---
 
 ## 🚢 Cloud Production Deployment
 
-- **Backend (Render Docker Container)**: Built using `backend/Dockerfile`. Render runs database migrations (`alembic upgrade head`) and launches `uvicorn app.main:app` on container startup.
-- **Frontend (Vercel)**: Deployed from `./frontend` directory. `NEXT_PUBLIC_API_URL` points to live Render backend (`https://aidost-backend.onrender.com`).
+- **Backend (Render Docker Container)**: Built using `backend/Dockerfile`. Render runs `alembic upgrade head` and launches `uvicorn app.main:app` on container startup. Set `SUPADATA_API_KEY` (for fast verbatim YouTube captions without proxy costs) and `REDIS_URL` (for atomic rate limiting) in Render Environment Variables. You can also test transcript reachability from Render Shell via `python backend/scripts/probe_youtube_transcript.py <VIDEO_ID>`.
+- **Frontend (Vercel)**: Deployed from `./frontend` directory. `NEXT_PUBLIC_API_URL` points to the live Render backend.
 
 ---
 
