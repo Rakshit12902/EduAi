@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import logging
 import math
@@ -84,6 +85,10 @@ class _NoCaptionsError(ValueError):
     """Raised ONLY when Tier 1 (and Tier 2 proxy if configured) confirm zero captions."""
 
 
+class _TranscriptBlockedError(RuntimeError):
+    """Raised when server transcript fetch is blocked and YOUTUBE_PROXY_URL is not configured."""
+
+
 class _TimeoutHTTPAdapter(HTTPAdapter):
     """Requests adapter enforcing a default network timeout for transcript fetches."""
 
@@ -162,7 +167,7 @@ def _fetch_oembed_title(video_id: str) -> str:
     fallback = f"YouTube Video ({video_id})"
     canon = canonical_youtube_url(video_id)
     try:
-        with httpx.Client(timeout=10.0, follow_redirects=False) as client:
+        with httpx.Client(timeout=5.0, follow_redirects=False) as client:
             with client.stream(
                 "GET",
                 "https://www.youtube.com/oembed",
@@ -364,15 +369,138 @@ def _fetch_transcript_with_api(
         session.close()
 
 
+SUPADATA_TRANSCRIPT_URL = "https://api.supadata.ai/v1/transcript"
+MAX_SUPADATA_BYTES = 5_000_000
+
+
+def _fetch_transcript_with_supadata(
+    video_id: str,
+    preferred_language: str,
+) -> Optional[Tuple[List[Dict[str, Any]], str]]:
+    """
+    Fetch verbatim timestamped YouTube captions via Supadata API when SUPADATA_API_KEY is set.
+    Returns (snippets, lang_code) on success, or None to fall through on transient/quota errors.
+    Raises _NoCaptionsError when Supadata confirms no native captions exist.
+    Never logs SUPADATA_API_KEY.
+    """
+    api_key = (getattr(settings, "SUPADATA_API_KEY", "") or "").strip()
+    if not api_key:
+        return None
+
+    canon_url = canonical_youtube_url(video_id)
+    base_lang = (preferred_language or "").split("-", 1)[0].lower()
+    lang_attempts: List[Optional[str]] = [base_lang] if base_lang else [None]
+    if base_lang:
+        lang_attempts.append(None)
+
+    max_dur = int(getattr(settings, "MAX_VIDEO_DURATION_SECONDS", 5400))
+
+    with httpx.Client(timeout=FETCH_TIMEOUT_SECONDS, follow_redirects=False) as client:
+        for idx, lang_opt in enumerate(lang_attempts):
+            params: Dict[str, str] = {"url": canon_url, "mode": "native"}
+            if lang_opt:
+                params["lang"] = lang_opt
+            try:
+                with client.stream(
+                    "GET",
+                    SUPADATA_TRANSCRIPT_URL,
+                    headers={"x-api-key": api_key},
+                    params=params,
+                ) as resp:
+                    status = resp.status_code
+                    if status in (206, 404):
+                        if idx + 1 < len(lang_attempts):
+                            continue
+                        raise _NoCaptionsError("No captions were found for this video.")
+                    if status != 200:
+                        logger.warning(
+                            "Supadata transcript fetch failed (video_id=%s, status=%d); falling back.",
+                            video_id,
+                            status,
+                        )
+                        return None
+
+                    raw = bytearray()
+                    for chunk in resp.iter_bytes():
+                        raw.extend(chunk)
+                        if len(raw) > MAX_SUPADATA_BYTES:
+                            raise ValueError("Transcript exceeds maximum supported length.")
+                    data = json.loads(raw.decode("utf-8", errors="replace"))
+            except _NoCaptionsError:
+                raise
+            except ValueError as val_err:
+                if _is_allowlisted_error(str(val_err).strip()):
+                    raise
+                logger.warning("Supadata response parse error (video_id=%s): %s", video_id, type(val_err).__name__)
+                return None
+            except Exception as exc:
+                logger.warning("Supadata request failed (video_id=%s): %s", video_id, type(exc).__name__)
+                return None
+
+            content = data.get("content") if isinstance(data, dict) else None
+            if not isinstance(content, list) or not content:
+                if idx + 1 < len(lang_attempts):
+                    continue
+                raise _NoCaptionsError("No captions were found for this video.")
+
+            raw_snippets: List[Dict[str, Any]] = []
+            total_chars = 0
+            for item in content:
+                if not isinstance(item, dict):
+                    continue
+                text_val = html.unescape(str(item.get("text") or "")).strip()
+                if not text_val:
+                    continue
+                if len(raw_snippets) >= MAX_TRANSCRIPT_SNIPPETS:
+                    raise ValueError("Transcript exceeds maximum supported length.")
+                try:
+                    offset_ms = float(item.get("offset") or 0.0)
+                    dur_ms = float(item.get("duration") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                start_val = offset_ms / 1000.0
+                dur_val = dur_ms / 1000.0
+                if not math.isfinite(start_val) or start_val < 0:
+                    start_val = 0.0
+                if not math.isfinite(dur_val) or dur_val < 0:
+                    dur_val = 0.0
+                if (start_val + dur_val) > (max_dur + DURATION_GRACE_SECONDS):
+                    mins = max_dur // 60
+                    raise ValueError(f"Video exceeds maximum allowed duration of {mins} minutes.")
+                total_chars += len(text_val)
+                if total_chars > MAX_TRANSCRIPT_CHARS:
+                    raise ValueError("Transcript exceeds maximum supported length.")
+                raw_snippets.append({
+                    "text": text_val,
+                    "start": start_val,
+                    "duration": dur_val,
+                })
+
+            if not raw_snippets:
+                raise _NoCaptionsError("No captions were found for this video.")
+
+            resolved_lang = str(data.get("lang") or lang_opt or "en")
+            return raw_snippets, resolved_lang
+
+    return None
+
+
 def _extract_transcript_tiered(
     video_id: str,
     preferred_language: str,
 ) -> Tuple[List[Dict[str, Any]], str, str]:
     """
+    Tier 0: optional Supadata API (fast verbatim captions, bypasses datacenter IP blocks).
     Tier 1: direct youtube-transcript-api.
-    Tier 2: optional YOUTUBE_PROXY_URL on IP/bot block, HTTP 429, or timeout/connection errors.
-    Raises _NoCaptionsError ONLY when captions are confirmed absent/disabled.
+    Tier 2: optional YOUTUBE_PROXY_URL on IP/bot block, VideoUnplayable, HTTP 429, or timeout/connection errors.
+    Raises _NoCaptionsError when captions are confirmed absent/disabled,
+    or _TranscriptBlockedError when blocked on server and YOUTUBE_PROXY_URL is unset.
     """
+    supadata_res = _fetch_transcript_with_supadata(video_id, preferred_language)
+    if supadata_res is not None:
+        snippets, lang_code = supadata_res
+        return snippets, "supadata", lang_code
+
     try:
         snippets, lang_code = _fetch_transcript_with_api(
             video_id=video_id,
@@ -387,11 +515,13 @@ def _extract_transcript_tiered(
             raise _NoCaptionsError("No captions were found for this video.") from None
         if isinstance(tier1_err, AgeRestricted):
             raise ValueError("Age-restricted videos are not supported.") from None
+        if isinstance(tier1_err, VideoUnavailable):
+            raise ValueError("This video is unavailable or private.") from None
         if isinstance(tier1_err, ValueError):
             raise
 
-        is_unavailable = isinstance(tier1_err, (VideoUnavailable, VideoUnplayable))
-        if not is_unavailable and not _is_proxy_retryable_error(tier1_err):
+        is_unplayable = isinstance(tier1_err, VideoUnplayable)
+        if not is_unplayable and not _is_proxy_retryable_error(tier1_err):
             raise
 
         proxy_url = None
@@ -402,24 +532,17 @@ def _extract_transcript_tiered(
             proxy_url = None
 
         if not proxy_url:
-            if is_unavailable:
-                logger.warning(
-                    "YouTube video fetch failed for video_id=%s (%s) and no YOUTUBE_PROXY_URL set.",
-                    video_id,
-                    type(tier1_err).__name__,
-                )
-                raise ValueError("This video is unavailable or private.") from None
             logger.warning(
                 "YouTube transcript blocked/failed for video_id=%s (%s) and no YOUTUBE_PROXY_URL set.",
                 video_id,
                 type(tier1_err).__name__,
             )
-            raise RuntimeError(
+            raise _TranscriptBlockedError(
                 "YouTube temporarily blocked transcript access from this server. "
                 "Please try again later."
             ) from None
 
-        if is_unavailable:
+        if is_unplayable:
             logger.info(
                 "YouTube Tier 1 returned %s for video_id=%s; retrying via Tier 2 proxy.",
                 type(tier1_err).__name__,
@@ -854,13 +977,20 @@ async def process_video_async(
                         video_id,
                         preferred_language,
                     )
-                except _NoCaptionsError as no_cap_err:
+                except (_NoCaptionsError, _TranscriptBlockedError) as fallback_reason:
+                    is_no_cap = isinstance(fallback_reason, _NoCaptionsError)
+                    step_label = (
+                        "No captions — generating AI notes"
+                        if is_no_cap
+                        else "Analyzing video with AI"
+                    )
                     logger.info(
-                        "No captions found for video_id=%s; attempting Tier 3 Gemini visual fallback.",
+                        "Triggering Tier 3 Gemini video fallback for video_id=%s (%s).",
                         video_id,
+                        type(fallback_reason).__name__,
                     )
                     await update_job_status(
-                        db, job.id, JobStatus.RUNNING, 45, "No captions — generating AI notes"
+                        db, job.id, JobStatus.RUNNING, 45, step_label
                     )
                     meta_duration, is_live = await loop.run_in_executor(
                         None, _fetch_watch_duration_and_live, video_id
@@ -879,14 +1009,18 @@ async def process_video_async(
                             timeout=GEMINI_VIDEO_TIMEOUT_SECONDS,
                         )
                     except asyncio.TimeoutError:
-                        raise ValueError(f"{no_cap_err} Automatic AI notes timed out.") from None
+                        raise RuntimeError("Visual analysis timed out. Please try a shorter video.") from None
                     except Exception as fallback_err:
+                        if getattr(settings, "GEMINI_API_KEY", "") and _is_allowlisted_error(
+                            str(fallback_err).strip()
+                        ):
+                            raise fallback_err from None
                         logger.warning(
                             "Implicit Tier 3 fallback skipped/failed for %s: %s",
                             video_id,
                             type(fallback_err).__name__,
                         )
-                        raise ValueError(str(no_cap_err)) from None
+                        raise ValueError(str(fallback_reason)) from None
 
             if not snippets:
                 raise ValueError("No usable transcript text could be extracted from this video.")

@@ -43,10 +43,11 @@ class Settings(BaseSettings):
     # RAG Configuration
     RAG_MIN_SCORE: float = Field(default=0.42, ge=0.0, le=1.0)
 
-    # Video Ingestion Configuration (optional; never log YOUTUBE_PROXY_URL)
+    # Video Ingestion Configuration (optional; never log YOUTUBE_PROXY_URL or SUPADATA_API_KEY)
     YOUTUBE_PROXY_URL: str = ""
+    SUPADATA_API_KEY: str = ""
     MAX_VIDEO_DURATION_SECONDS: int = Field(default=5400, ge=60, le=21600)
-    MAX_GEMINI_VIDEO_DURATION_SECONDS: int = Field(default=2700, ge=60, le=5400)
+    MAX_GEMINI_VIDEO_DURATION_SECONDS: int = Field(default=1800, ge=60, le=5400)
     MAX_VIDEOS_PER_HOUR_PER_USER: int = Field(default=10, ge=1, le=200)
     MAX_VISUAL_VIDEOS_PER_HOUR_PER_USER: int = Field(default=3, ge=1, le=50)
 
