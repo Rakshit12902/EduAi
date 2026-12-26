@@ -3,6 +3,7 @@ import json
 import logging
 import math
 import re
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -58,7 +59,8 @@ WINDOW_NON_ASCII_TARGET_CHARS = 450
 WINDOW_NON_ASCII_HARD_MAX_CHARS = 600
 WINDOW_OVERLAP_SNIPPETS = 2
 FETCH_TIMEOUT_SECONDS = 15.0
-GEMINI_VIDEO_MODEL = "gemini-3.6-flash"
+GEMINI_VIDEO_MODELS = ("gemini-3.6-flash", "gemini-3.8-flash", "gemini-2.5-flash")
+GEMINI_VIDEO_RETRY_DELAY_SECONDS = 1.5
 GEMINI_VIDEO_TIMEOUT_SECONDS = 180.0
 GENERIC_VIDEO_ERROR = "Video processing failed. Please try again later."
 
@@ -110,6 +112,7 @@ _ALLOWLISTED_ERROR_PREFIXES = (
     "Could not verify video duration for visual analysis",
     "Visual analysis is unavailable on this server.",
     "Visual analysis timed out",
+    "AI video service is temporarily busy.",
     "YouTube temporarily blocked transcript access",
     "No usable transcript text could be extracted",
     "No usable visual content could be extracted",
@@ -523,6 +526,29 @@ def _parse_timestamped_notes(
     return snippets
 
 
+def _is_transient_gemini_error(exc: Exception) -> bool:
+    """Detect temporary Gemini 503/429 spikes suitable for retry/fallback."""
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "503",
+            "unavailable",
+            "high demand",
+            "429",
+            "resource_exhausted",
+            "timeout",
+            "timed out",
+        )
+    )
+
+
+def _is_model_unavailable_error(exc: Exception) -> bool:
+    """Detect 404/unsupported model errors so fallback can try another candidate."""
+    msg = str(exc).lower()
+    return "404" in msg or "not_found" in msg or "not found" in msg or "not supported" in msg
+
+
 def _extract_with_gemini_video(
     video_id: str,
     preferred_language: str,
@@ -531,6 +557,7 @@ def _extract_with_gemini_video(
     """
     Tier 3 (opt-in include_visuals=True OR confirmed zero captions):
     Pass public canonical YouTube URL via Part.from_uri to Gemini (google-genai==0.3.0).
+    Retries once on transient 503/429 errors and falls back across Gemini Flash models.
     NEVER called for IP-blocked/429/timeout transcript failures.
     """
     if not getattr(settings, "GEMINI_API_KEY", ""):
@@ -565,16 +592,58 @@ def _extract_with_gemini_video(
     video_part = types.Part.from_uri(file_uri=canon_url, mime_type="video/mp4")
     # Note: google-genai==0.3.0 rejects media_resolution on Google AI mldev (Vertex-only in 0.3.0).
     config = types.GenerateContentConfig(temperature=0.2, max_output_tokens=4096)
-    response = client.models.generate_content(
-        model=GEMINI_VIDEO_MODEL,
-        contents=[
-            types.Content(
-                role="user",
-                parts=[video_part, types.Part(text=prompt)],
-            )
-        ],
-        config=config,
-    )
+    contents = [
+        types.Content(
+            role="user",
+            parts=[video_part, types.Part(text=prompt)],
+        )
+    ]
+
+    response = None
+    last_err: Optional[Exception] = None
+    saw_transient = False
+
+    for idx, model_name in enumerate(GEMINI_VIDEO_MODELS):
+        attempts = 2 if idx == 0 else 1
+        for attempt in range(attempts):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+                break
+            except Exception as exc:
+                last_err = exc
+                is_transient = _is_transient_gemini_error(exc)
+                is_missing_model = _is_model_unavailable_error(exc)
+                if is_transient:
+                    saw_transient = True
+                logger.warning(
+                    "Gemini video call failed (model=%s, attempt=%d/%d, err=%s)",
+                    model_name,
+                    attempt + 1,
+                    attempts,
+                    type(exc).__name__,
+                )
+                if is_transient and attempt + 1 < attempts:
+                    time.sleep(GEMINI_VIDEO_RETRY_DELAY_SECONDS)
+                    continue
+                if is_transient or is_missing_model:
+                    break
+                raise
+        if response is not None:
+            break
+
+    if response is None:
+        if saw_transient:
+            raise RuntimeError(
+                "AI video service is temporarily busy. Please try again in a minute."
+            ) from None
+        if last_err is not None:
+            raise last_err
+        raise RuntimeError("Visual analysis failed.")
+
     raw_notes = (getattr(response, "text", None) or "").strip()
     snippets = _parse_timestamped_notes(raw_notes, max_duration=duration_seconds)
     if not snippets:
