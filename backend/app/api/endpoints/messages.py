@@ -4,8 +4,9 @@ import logging
 import re
 import time
 import uuid
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
@@ -14,9 +15,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
 
-from app.api.deps import get_current_user, get_db
+from app.api.deps import get_current_user, get_db, verify_chat_ownership
 from app.core.config import settings
-from app.core.rate_limit import enforce_rate_limit
+from app.core.gemini_client import get_gemini_client
 from app.core.rag import (
     build_prompt_with_chunks,
     embed_query,
@@ -26,6 +27,7 @@ from app.core.rag import (
     rerank_chunks,
     retrieve_chunks,
 )
+from app.core.rate_limit import enforce_rate_limit
 from app.core.token_budget import (
     cap_output_tokens,
     estimate_messages_tokens,
@@ -36,9 +38,16 @@ from app.db.session import AsyncSessionLocal
 from app.models.chat import Chat
 from app.models.document import Document
 from app.models.enums import AnswerType, MessageRole
-from app.models.message import Message, MessageSource
+from app.models.message import Feedback, Message, MessageSource
+from app.models.settings import UserSettings
 from app.models.user import UserProfile
 from app.schemas.message import MessageCreate, MessageResponse
+from app.services.youtube_utils import (
+    VIDEO_ID_RE,
+    build_youtube_jump_url,
+    canonical_youtube_url,
+    format_timestamp,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -88,21 +97,8 @@ _REFUSAL_RE = re.compile(
     re.IGNORECASE,
 )
 
-_gemini_client_cache: Optional[Any] = None
-_gemini_client_key: Optional[str] = None
-
-
 def _get_gemini_client() -> Any:
-    global _gemini_client_cache, _gemini_client_key
-    api_key = settings.GEMINI_API_KEY
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY is not configured.")
-    if _gemini_client_cache is None or _gemini_client_key != api_key:
-        from google import genai
-
-        _gemini_client_cache = genai.Client(api_key=api_key)
-        _gemini_client_key = api_key
-    return _gemini_client_cache
+    return get_gemini_client(api_key=settings.GEMINI_API_KEY, required=True)
 
 
 class ThinkFilter:
@@ -155,6 +151,19 @@ class ThinkFilter:
         if self.in_think:
             return "\n\n*[The AI's reasoning process exceeded the token limit and was cut off. Try asking a simpler question.]*"
         return self.buffer
+
+
+@dataclass
+class _StreamOutcome:
+    """Mutable result populated by _stream_llm_with_fallback once a provider succeeds."""
+
+    full_response: str = ""
+    reported_total_tokens: Optional[int] = None
+    used_provider: str = "groq"
+    used_model: str = DEFAULT_GROQ_MODEL
+    used_prompt_chunks: List[Any] = field(default_factory=list)
+    used_messages: List[Dict[str, str]] = field(default_factory=list)
+    think_filter: ThinkFilter = field(default_factory=ThinkFilter)
 
 
 def resolve_model(user_model: str) -> Tuple[str, str]:
@@ -223,6 +232,7 @@ def _build_gemini_contents(messages: List[Dict[str, str]]) -> Tuple[Optional[str
     Convert OpenAI-style messages into Gemini (system_instruction, List[types.Content]).
     Drops leading model turns and merges consecutive same-role turns for API validity.
     """
+    # Deferred import avoids loading google-genai unless Gemini is invoked.
     from google.genai import types
 
     system_parts: List[str] = []
@@ -493,13 +503,6 @@ def _build_sources(
             sse_item["end_seconds"] = max(0, end_seconds)
 
         if sse_item["source_type"] == "youtube":
-            from app.services.youtube_utils import (
-                VIDEO_ID_RE,
-                build_youtube_jump_url,
-                canonical_youtube_url,
-                format_timestamp,
-            )
-
             vid = payload.get("external_id")
             if vid and VIDEO_ID_RE.fullmatch(str(vid)):
                 sse_item["source_url"] = canonical_youtube_url(str(vid))
@@ -535,16 +538,8 @@ async def get_messages(
     current_user: UserProfile = Depends(get_current_user),
 ):
     """Get chat history for a specific chat."""
-    chat_uuid = _safe_uuid(chat_id)
-    if chat_uuid is None:
-        raise HTTPException(status_code=404, detail="Chat not found")
-
-    result = await db.execute(
-        select(Chat).where(Chat.id == chat_uuid, Chat.user_id == current_user.id)
-    )
-    chat = result.scalars().first()
-    if not chat:
-        raise HTTPException(status_code=404, detail="Chat not found")
+    chat = await verify_chat_ownership(db, chat_id, current_user.id)
+    chat_uuid = chat.id
 
     result = await db.execute(
         select(Message)
@@ -559,6 +554,355 @@ async def get_messages(
     return [m for m in raw_messages if m.content and m.content.strip()]
 
 
+async def _save_user_message(
+    db_session_factory: Any,
+    chat_id: Any,
+    user_id: Any,
+    query: str,
+) -> None:
+    """Persist the incoming user message before starting retrieval and streaming."""
+    async with db_session_factory() as db:
+        db.add(
+            Message(
+                chat_id=chat_id,
+                user_id=user_id,
+                role=MessageRole.user,
+                content=query,
+            )
+        )
+        await db.commit()
+
+
+async def _retrieve_context(user_id: Any, chat_id: Any, query: str) -> List[Any]:
+    """Embed and retrieve candidate Qdrant chunks, degrading gracefully on errors."""
+    try:
+        query_vector = await embed_query(query)
+        return await retrieve_chunks(
+            user_id=str(user_id),
+            chat_id=str(chat_id),
+            query_vector=query_vector,
+            query=query,
+            top_k=20,
+        )
+    except Exception as rag_err:
+        logger.warning("RAG retrieval warning, falling back to general knowledge: %s", rag_err)
+        return []
+
+
+async def _load_user_preferences(
+    db_session_factory: Any,
+    user_id: Any,
+    model_override: Optional[str],
+) -> Tuple[str, float, str, Optional[int]]:
+    """Load UserSettings and conditionally persist a validated model override in one session."""
+    user_model = DEFAULT_GROQ_MODEL
+    user_temp = 0.2
+    user_lang = "en"
+    user_max_tokens: Optional[int] = None
+    override_candidate = (
+        str(model_override).strip() if (model_override and str(model_override).strip()) else None
+    )
+
+    async with db_session_factory() as db:
+        settings_res = await db.execute(
+            select(UserSettings).where(UserSettings.user_id == user_id)
+        )
+        u_settings = settings_res.scalars().first()
+        if u_settings:
+            if u_settings.llm_model:
+                user_model = u_settings.llm_model
+            if u_settings.temperature is not None:
+                user_temp = float(u_settings.temperature)
+            if u_settings.max_tokens is not None:
+                user_max_tokens = int(u_settings.max_tokens)
+            if u_settings.language:
+                user_lang = (
+                    u_settings.language.value
+                    if hasattr(u_settings.language, "value")
+                    else str(u_settings.language)
+                )
+
+            if override_candidate:
+                user_model = override_candidate
+                if (
+                    override_candidate in MODEL_CONFIG_MAP
+                    or override_candidate.lower() in MODEL_CONFIG_MAP
+                ) and u_settings.llm_model != override_candidate:
+                    try:
+                        u_settings.llm_model = override_candidate
+                        await db.commit()
+                    except Exception as set_err:
+                        logger.warning("Could not persist user model selection: %s", set_err)
+        elif override_candidate:
+            user_model = override_candidate
+
+    return user_model, user_temp, user_lang, user_max_tokens
+
+
+async def _prepare_provider_prompt(
+    query: str,
+    history: List[Dict[str, str]],
+    retrieved_chunks: List[Any],
+    user_lang: str,
+    provider_name: str,
+    output_budget: int,
+    prompt_cache: Dict[Tuple[str, int], Tuple[List[Any], List[Dict[str, str]]]],
+) -> Tuple[List[Any], List[Dict[str, str]]]:
+    """Build and cache token-budgeted prompt messages + included chunks per (provider, out_max)."""
+    cache_key = (provider_name, output_budget)
+    if cache_key in prompt_cache:
+        return prompt_cache[cache_key]
+    budget = get_budget(provider_name)
+    selected_chunks = await rerank_chunks(
+        query=query,
+        chunks=retrieved_chunks,
+        top_n=15,
+        context_token_budget=budget.context_max,
+    )
+    prompt_messages, included_chunks = build_prompt_with_chunks(
+        query=query,
+        context_chunks=selected_chunks,
+        history=history,
+        language=user_lang,
+        provider=provider_name,
+        output_tokens=output_budget,
+    )
+    prompt_cache[cache_key] = (included_chunks, prompt_messages)
+    return prompt_cache[cache_key]
+
+
+async def _open_provider_stream(
+    provider: str,
+    model_id: str,
+    budgeted_messages: List[Dict[str, str]],
+    user_temp: float,
+    out_max: int,
+) -> Any:
+    """Open an async streaming completion on Gemini or Groq."""
+    if provider == "gemini":
+        # Deferred import avoids loading google-genai unless Gemini is invoked.
+        from google.genai import types
+
+        gemini_client = _get_gemini_client()
+        sys_inst, contents = _build_gemini_contents(budgeted_messages)
+        config = types.GenerateContentConfig(
+            system_instruction=sys_inst,
+            temperature=user_temp,
+            max_output_tokens=out_max,
+        )
+        return gemini_client.aio.models.generate_content_stream(
+            model=model_id,
+            contents=contents,
+            config=config,
+        )
+
+    groq_kwargs = _build_groq_kwargs(
+        model_id=model_id,
+        messages=budgeted_messages,
+        temperature=user_temp,
+        max_tokens=out_max,
+    )
+    return await groq_client.chat.completions.create(**groq_kwargs)
+
+
+async def _stream_llm_with_fallback(
+    chat_id: Any,
+    query: str,
+    history: List[Dict[str, str]],
+    retrieved_chunks: List[Any],
+    user_lang: str,
+    user_temp: float,
+    user_max_tokens: Optional[int],
+    attempts: List[Tuple[str, str, bool]],
+    outcome: _StreamOutcome,
+) -> AsyncGenerator[str, None]:
+    """
+    Stream tokens with first-chunk-safe fallback across attempts, re-budgeting per provider.
+    Raises RuntimeError if every candidate fails before producing visible output.
+    """
+    prompt_cache: Dict[Tuple[str, int], Tuple[List[Any], List[Dict[str, str]]]] = {}
+    stream_succeeded = False
+    last_error: Optional[Exception] = None
+    gemini_not_found = False
+
+    for attempt_idx, (provider, model_id, only_if_gemini_404) in enumerate(attempts):
+        if only_if_gemini_404 and not gemini_not_found:
+            continue
+
+        out_max = cap_output_tokens(user_max_tokens, provider, model_id=model_id)
+        prompt_chunks, budgeted_messages = await _prepare_provider_prompt(
+            query=query,
+            history=history,
+            retrieved_chunks=retrieved_chunks,
+            user_lang=user_lang,
+            provider_name=provider,
+            output_budget=out_max,
+            prompt_cache=prompt_cache,
+        )
+        prompt_est = estimate_messages_tokens(budgeted_messages)
+        emitted_any_token = False
+        finish_reason: Optional[str] = None
+        think_filter = ThinkFilter()
+        full_response = ""
+        reported_total_tokens: Optional[int] = None
+
+        try:
+            logger.info(
+                "llm_attempt chat_id=%s provider=%s model=%s attempt=%d est_prompt_tokens=%d max_output=%d chunks=%d",
+                chat_id,
+                provider,
+                model_id,
+                attempt_idx + 1,
+                prompt_est,
+                out_max,
+                len(prompt_chunks),
+            )
+            stream = await _open_provider_stream(
+                provider, model_id, budgeted_messages, user_temp, out_max
+            )
+            stream_iter = stream.__aiter__()
+            try:
+                first_chunk = await asyncio.wait_for(
+                    stream_iter.__anext__(), timeout=STREAM_CHUNK_TIMEOUT_SECONDS
+                )
+            except StopAsyncIteration:
+                raise RuntimeError(f"Empty stream returned by {provider}/{model_id}")
+
+            chunk = first_chunk
+            while True:
+                chunk_tokens = _extract_chunk_total_tokens(chunk)
+                if chunk_tokens is not None:
+                    reported_total_tokens = chunk_tokens
+                fr = _extract_finish_reason(chunk)
+                if fr:
+                    finish_reason = fr
+
+                content = _extract_chunk_text(chunk)
+                if content:
+                    filtered = think_filter.process(content)
+                    if filtered:
+                        emitted_any_token = True
+                        full_response += filtered
+                        yield f"data: {json.dumps({'type': 'token', 'text': filtered})}\n\n"
+
+                try:
+                    chunk = await asyncio.wait_for(
+                        stream_iter.__anext__(), timeout=STREAM_CHUNK_TIMEOUT_SECONDS
+                    )
+                except StopAsyncIteration:
+                    break
+
+            if not emitted_any_token and not think_filter.in_think:
+                if finish_reason == "length":
+                    logger.warning(
+                        "Provider %s/%s hit finish_reason=length with empty content (max_tokens=%d).",
+                        provider,
+                        model_id,
+                        out_max,
+                    )
+                raise RuntimeError(f"Stream from {provider}/{model_id} produced zero visible tokens")
+
+            outcome.full_response = full_response
+            outcome.reported_total_tokens = reported_total_tokens
+            outcome.used_provider = provider
+            outcome.used_model = model_id
+            outcome.used_prompt_chunks = prompt_chunks
+            outcome.used_messages = budgeted_messages
+            outcome.think_filter = think_filter
+            stream_succeeded = True
+            break
+
+        except Exception as exc:
+            last_error = exc
+            if provider == "gemini" and _is_model_not_found_error(exc):
+                gemini_not_found = True
+            if emitted_any_token:
+                raise
+            logger.warning(
+                "LLM attempt failed before first token (provider=%s model=%s): %s. Trying fallback...",
+                provider,
+                model_id,
+                exc,
+            )
+
+    if not stream_succeeded:
+        raise RuntimeError(f"All LLM providers failed. Last error: {last_error}")
+
+
+async def _persist_assistant_turn(
+    db_session_factory: Any,
+    chat_id: Any,
+    user_id: Any,
+    query: str,
+    full_response: str,
+    answer_type: AnswerType,
+    total_tokens: int,
+    response_time_ms: int,
+    sources_db: List[Dict[str, Any]],
+) -> None:
+    """Persist assistant message, ownership-verified MessageSource rows, and chat title/timestamp."""
+    async with db_session_factory() as db:
+        assistant_message = Message(
+            chat_id=chat_id,
+            user_id=user_id,
+            role=MessageRole.assistant,
+            content=(
+                full_response.strip()
+                if full_response and full_response.strip()
+                else "*(The model was unable to complete the response. Please try again.)*"
+            ),
+            answer_type=answer_type,
+            tokens=total_tokens,
+            response_time_ms=response_time_ms,
+        )
+        db.add(assistant_message)
+        await db.commit()
+        await db.refresh(assistant_message)
+
+        if sources_db:
+            candidate_doc_ids = list({src["document_id"] for src in sources_db})
+            owned_docs_res = await db.execute(
+                select(Document.id).where(
+                    Document.id.in_(candidate_doc_ids),
+                    Document.user_id == user_id,
+                    Document.chat_id == chat_id,
+                )
+            )
+            owned_doc_ids = set(owned_docs_res.scalars().all())
+            for src in sources_db:
+                if src["document_id"] not in owned_doc_ids:
+                    continue
+                db.add(
+                    MessageSource(
+                        message_id=assistant_message.id,
+                        document_id=src["document_id"],
+                        chunk_id=src["chunk_id"],
+                        chunk_index=src["chunk_index"],
+                        page_number=src["page_number"],
+                        start_seconds=src["start_seconds"],
+                        end_seconds=src["end_seconds"],
+                        relevance_score=src["relevance_score"],
+                        excerpt=src["excerpt"],
+                    )
+                )
+
+        chat_result = await db.execute(
+            select(Chat).where(Chat.id == chat_id, Chat.user_id == user_id)
+        )
+        chat_obj = chat_result.scalars().first()
+        if chat_obj:
+            chat_obj.last_message_at = datetime.now(timezone.utc)
+            if chat_obj.title in ["New Chat", "New Study Session", "Untitled Chat", ""]:
+                words = query.split()
+                new_title = " ".join(words[:6])
+                if len(words) > 6:
+                    new_title += "..."
+                chat_obj.title = new_title
+            db.add(chat_obj)
+
+        await db.commit()
+
+
 async def generate_chat_stream(
     db_session_factory,
     chat_id: str,
@@ -570,244 +914,42 @@ async def generate_chat_stream(
     """Generator for StreamingResponse with per-provider budgeting and first-chunk-safe fallback."""
     start_time = time.perf_counter()
 
-    # 1. Save user message to DB immediately
-    async with db_session_factory() as db:
-        user_message = Message(
-            chat_id=chat_id,
-            user_id=user_id,
-            role=MessageRole.user,
-            content=query,
-        )
-        db.add(user_message)
-        await db.commit()
-
-    # 2. RAG retrieval + provider routing + streaming
+    # 1. Save user message to DB immediately, then run RAG + streaming
     try:
+        await _save_user_message(db_session_factory, chat_id, user_id, query)
+
+        # 2. RAG retrieval + provider routing + streaming
         summary_mode = is_summary_intent(query)
-        retrieved_chunks: List[Any] = []
-        try:
-            query_vector = await embed_query(query)
-            retrieved_chunks = await retrieve_chunks(
-                user_id=str(user_id),
-                chat_id=str(chat_id),
-                query_vector=query_vector,
-                query=query,
-                top_k=20,
-            )
-        except Exception as rag_err:
-            logger.warning("RAG retrieval warning, falling back to general knowledge: %s", rag_err)
-            retrieved_chunks = []
-
-        # Fetch user settings and conditionally persist validated model override in ONE DB session.
-        user_model = DEFAULT_GROQ_MODEL
-        user_temp = 0.2
-        user_lang = "en"
-        user_max_tokens: Optional[int] = None
-        override_candidate = str(model_override).strip() if (model_override and str(model_override).strip()) else None
-
-        async with db_session_factory() as db:
-            from app.models.settings import UserSettings
-
-            settings_res = await db.execute(
-                select(UserSettings).where(UserSettings.user_id == user_id)
-            )
-            u_settings = settings_res.scalars().first()
-            if u_settings:
-                if u_settings.llm_model:
-                    user_model = u_settings.llm_model
-                if u_settings.temperature is not None:
-                    user_temp = float(u_settings.temperature)
-                if u_settings.max_tokens is not None:
-                    user_max_tokens = int(u_settings.max_tokens)
-                if u_settings.language:
-                    user_lang = (
-                        u_settings.language.value
-                        if hasattr(u_settings.language, "value")
-                        else str(u_settings.language)
-                    )
-
-                if override_candidate:
-                    user_model = override_candidate
-                    if (
-                        override_candidate in MODEL_CONFIG_MAP
-                        or override_candidate.lower() in MODEL_CONFIG_MAP
-                    ) and u_settings.llm_model != override_candidate:
-                        try:
-                            u_settings.llm_model = override_candidate
-                            await db.commit()
-                        except Exception as set_err:
-                            logger.warning("Could not persist user model selection: %s", set_err)
-            elif override_candidate:
-                user_model = override_candidate
-
+        retrieved_chunks = await _retrieve_context(user_id, chat_id, query)
+        user_model, user_temp, user_lang, user_max_tokens = await _load_user_preferences(
+            db_session_factory, user_id, model_override
+        )
         primary_provider, primary_model = resolve_model(user_model)
         attempts = _build_attempt_chain(primary_provider, primary_model)
 
-        # Cache budgeted prompt artifacts per (provider, out_max) so fallback re-budgets cleanly.
-        prompt_cache: Dict[Tuple[str, int], Tuple[List[Any], List[Dict[str, str]]]] = {}
+        outcome = _StreamOutcome(used_provider=primary_provider, used_model=primary_model)
+        async for sse_event in _stream_llm_with_fallback(
+            chat_id=chat_id,
+            query=query,
+            history=history,
+            retrieved_chunks=retrieved_chunks,
+            user_lang=user_lang,
+            user_temp=user_temp,
+            user_max_tokens=user_max_tokens,
+            attempts=attempts,
+            outcome=outcome,
+        ):
+            yield sse_event
 
-        async def _prepare_for_provider(
-            provider_name: str,
-            output_budget: int,
-        ) -> Tuple[List[Any], List[Dict[str, str]]]:
-            cache_key = (provider_name, output_budget)
-            if cache_key in prompt_cache:
-                return prompt_cache[cache_key]
-            budget = get_budget(provider_name)
-            selected_chunks = await rerank_chunks(
-                query=query,
-                chunks=retrieved_chunks,
-                top_n=15,
-                context_token_budget=budget.context_max,
-            )
-            prompt_messages, included_chunks = build_prompt_with_chunks(
-                query=query,
-                context_chunks=selected_chunks,
-                history=history,
-                language=user_lang,
-                provider=provider_name,
-                output_tokens=output_budget,
-            )
-            prompt_cache[cache_key] = (included_chunks, prompt_messages)
-            return prompt_cache[cache_key]
-
-        full_response = ""
-        think_filter = ThinkFilter()
-        reported_total_tokens: Optional[int] = None
-        used_provider = primary_provider
-        used_model = primary_model
-        used_prompt_chunks: List[Any] = []
-        used_messages: List[Dict[str, str]] = []
-        stream_succeeded = False
-        last_error: Optional[Exception] = None
-        gemini_not_found = False
-
-        for attempt_idx, (provider, model_id, only_if_gemini_404) in enumerate(attempts):
-            if only_if_gemini_404 and not gemini_not_found:
-                continue
-
-            out_max = cap_output_tokens(user_max_tokens, provider, model_id=model_id)
-            prompt_chunks, budgeted_messages = await _prepare_for_provider(provider, out_max)
-            prompt_est = estimate_messages_tokens(budgeted_messages)
-            emitted_any_token = False
-            finish_reason: Optional[str] = None
-
-            try:
-                logger.info(
-                    "llm_attempt chat_id=%s provider=%s model=%s attempt=%d est_prompt_tokens=%d max_output=%d chunks=%d",
-                    chat_id,
-                    provider,
-                    model_id,
-                    attempt_idx + 1,
-                    prompt_est,
-                    out_max,
-                    len(prompt_chunks),
-                )
-
-                if provider == "gemini":
-                    from google.genai import types
-
-                    gemini_client = _get_gemini_client()
-                    sys_inst, contents = _build_gemini_contents(budgeted_messages)
-                    config = types.GenerateContentConfig(
-                        system_instruction=sys_inst,
-                        temperature=user_temp,
-                        max_output_tokens=out_max,
-                    )
-                    stream = gemini_client.aio.models.generate_content_stream(
-                        model=model_id,
-                        contents=contents,
-                        config=config,
-                    )
-                else:
-                    groq_kwargs = _build_groq_kwargs(
-                        model_id=model_id,
-                        messages=budgeted_messages,
-                        temperature=user_temp,
-                        max_tokens=out_max,
-                    )
-                    stream = await groq_client.chat.completions.create(**groq_kwargs)
-
-                stream_iter = stream.__aiter__()
-                try:
-                    first_chunk = await asyncio.wait_for(
-                        stream_iter.__anext__(), timeout=STREAM_CHUNK_TIMEOUT_SECONDS
-                    )
-                except StopAsyncIteration:
-                    raise RuntimeError(f"Empty stream returned by {provider}/{model_id}")
-
-                used_provider = provider
-                used_model = model_id
-                used_prompt_chunks = prompt_chunks
-                used_messages = budgeted_messages
-
-                chunk = first_chunk
-                while True:
-                    chunk_tokens = _extract_chunk_total_tokens(chunk)
-                    if chunk_tokens is not None:
-                        reported_total_tokens = chunk_tokens
-                    fr = _extract_finish_reason(chunk)
-                    if fr:
-                        finish_reason = fr
-
-                    content = _extract_chunk_text(chunk)
-                    if content:
-                        filtered = think_filter.process(content)
-                        if filtered:
-                            emitted_any_token = True
-                            full_response += filtered
-                            payload = json.dumps({"type": "token", "text": filtered})
-                            yield f"data: {payload}\n\n"
-
-                    try:
-                        chunk = await asyncio.wait_for(
-                            stream_iter.__anext__(), timeout=STREAM_CHUNK_TIMEOUT_SECONDS
-                        )
-                    except StopAsyncIteration:
-                        break
-
-                if not emitted_any_token and not think_filter.in_think:
-                    if finish_reason == "length":
-                        logger.warning(
-                            "Provider %s/%s hit finish_reason=length with empty content (max_tokens=%d).",
-                            provider,
-                            model_id,
-                            out_max,
-                        )
-                    raise RuntimeError(f"Stream from {provider}/{model_id} produced zero visible tokens")
-
-                stream_succeeded = True
-                break
-
-            except Exception as exc:
-                last_error = exc
-                if provider == "gemini" and _is_model_not_found_error(exc):
-                    gemini_not_found = True
-                if emitted_any_token:
-                    raise
-                logger.warning(
-                    "LLM attempt failed before first token (provider=%s model=%s): %s. Trying fallback...",
-                    provider,
-                    model_id,
-                    exc,
-                )
-                think_filter = ThinkFilter()
-                full_response = ""
-                reported_total_tokens = None
-
-        if not stream_succeeded:
-            raise RuntimeError(f"All LLM providers failed. Last error: {last_error}")
-
-        final_text = think_filter.flush()
+        final_text = outcome.think_filter.flush()
         if final_text:
-            full_response += final_text
-            payload = json.dumps({"type": "token", "text": final_text})
-            yield f"data: {payload}\n\n"
+            outcome.full_response += final_text
+            yield f"data: {json.dumps({'type': 'token', 'text': final_text})}\n\n"
 
         # 3. Build cited sources strictly from [S#] markers (with conservative fallback)
         answer_type, sources_sse, sources_db = _build_sources(
-            full_response=full_response,
-            prompt_chunks=used_prompt_chunks,
+            full_response=outcome.full_response,
+            prompt_chunks=outcome.used_prompt_chunks,
             summary_mode=summary_mode,
         )
 
@@ -824,18 +966,21 @@ async def generate_chat_stream(
 
         # 4. Compute telemetry & persist assistant message + ownership-verified sources
         response_time_ms = int((time.perf_counter() - start_time) * 1000)
-        if reported_total_tokens and reported_total_tokens > 0:
-            total_tokens = reported_total_tokens
+        if outcome.reported_total_tokens and outcome.reported_total_tokens > 0:
+            total_tokens = outcome.reported_total_tokens
             token_source = "provider"
         else:
-            total_tokens = estimate_messages_tokens(used_messages) + estimate_tokens(full_response)
+            total_tokens = (
+                estimate_messages_tokens(outcome.used_messages)
+                + estimate_tokens(outcome.full_response)
+            )
             token_source = "estimated"
 
         logger.info(
             "llm_complete chat_id=%s provider=%s model=%s tokens=%d token_source=%s response_time_ms=%d answer_type=%s sources=%d",
             chat_id,
-            used_provider,
-            used_model,
+            outcome.used_provider,
+            outcome.used_model,
             total_tokens,
             token_source,
             response_time_ms,
@@ -843,72 +988,22 @@ async def generate_chat_stream(
             len(sources_db),
         )
 
-        async with db_session_factory() as db:
-            assistant_message = Message(
-                chat_id=chat_id,
-                user_id=user_id,
-                role=MessageRole.assistant,
-                content=(
-                    full_response.strip()
-                    if full_response and full_response.strip()
-                    else "*(The model was unable to complete the response. Please try again.)*"
-                ),
-                answer_type=answer_type,
-                tokens=total_tokens,
-                response_time_ms=response_time_ms,
-            )
-            db.add(assistant_message)
-            await db.commit()
-            await db.refresh(assistant_message)
-
-            if sources_db:
-                candidate_doc_ids = list({src["document_id"] for src in sources_db})
-                owned_docs_res = await db.execute(
-                    select(Document.id).where(
-                        Document.id.in_(candidate_doc_ids),
-                        Document.user_id == user_id,
-                        Document.chat_id == chat_id,
-                    )
-                )
-                owned_doc_ids = set(owned_docs_res.scalars().all())
-                for src in sources_db:
-                    if src["document_id"] not in owned_doc_ids:
-                        continue
-                    db.add(
-                        MessageSource(
-                            message_id=assistant_message.id,
-                            document_id=src["document_id"],
-                            chunk_id=src["chunk_id"],
-                            chunk_index=src["chunk_index"],
-                            page_number=src["page_number"],
-                            start_seconds=src["start_seconds"],
-                            end_seconds=src["end_seconds"],
-                            relevance_score=src["relevance_score"],
-                            excerpt=src["excerpt"],
-                        )
-                    )
-
-            chat_result = await db.execute(
-                select(Chat).where(Chat.id == chat_id, Chat.user_id == user_id)
-            )
-            chat_obj = chat_result.scalars().first()
-            if chat_obj:
-                chat_obj.last_message_at = datetime.now(timezone.utc)
-                if chat_obj.title in ["New Chat", "New Study Session", "Untitled Chat", ""]:
-                    words = query.split()
-                    new_title = " ".join(words[:6])
-                    if len(words) > 6:
-                        new_title += "..."
-                    chat_obj.title = new_title
-                db.add(chat_obj)
-
-            await db.commit()
+        await _persist_assistant_turn(
+            db_session_factory=db_session_factory,
+            chat_id=chat_id,
+            user_id=user_id,
+            query=query,
+            full_response=outcome.full_response,
+            answer_type=answer_type,
+            total_tokens=total_tokens,
+            response_time_ms=response_time_ms,
+            sources_db=sources_db,
+        )
 
     except Exception as e:
         logger.error("Chat streaming generation error: %s", e, exc_info=True)
         safe_error_msg = "An error occurred while generating the response. Please try again."
-        error_payload = json.dumps({"error": safe_error_msg})
-        yield f"data: {error_payload}\n\n"
+        yield f"data: {json.dumps({'error': safe_error_msg})}\n\n"
 
 
 @router.post("/")
@@ -920,16 +1015,8 @@ async def stream_chat(
     current_user: UserProfile = Depends(get_current_user),
 ):
     """Send a message to a chat and get a streaming response."""
-    chat_uuid = _safe_uuid(chat_id)
-    if chat_uuid is None:
-        raise HTTPException(status_code=404, detail="Chat not found")
-
-    result = await db.execute(
-        select(Chat).where(Chat.id == chat_uuid, Chat.user_id == current_user.id)
-    )
-    chat = result.scalars().first()
-    if not chat:
-        raise HTTPException(status_code=404, detail="Chat not found")
+    chat = await verify_chat_ownership(db, chat_id, current_user.id)
+    chat_uuid = chat.id
 
     max_msgs = int(getattr(settings, "MAX_MESSAGES_PER_MINUTE_PER_USER", 10))
     await enforce_rate_limit(
@@ -988,11 +1075,7 @@ async def submit_feedback(
     if chat_uuid is None or msg_uuid is None:
         raise HTTPException(status_code=404, detail="Message not found")
 
-    chat_res = await db.execute(
-        select(Chat).where(Chat.id == chat_uuid, Chat.user_id == current_user.id)
-    )
-    if not chat_res.scalars().first():
-        raise HTTPException(status_code=404, detail="Chat not found")
+    await verify_chat_ownership(db, chat_uuid, current_user.id)
 
     msg_res = await db.execute(
         select(Message).where(
@@ -1004,8 +1087,6 @@ async def submit_feedback(
     msg = msg_res.scalars().first()
     if not msg:
         raise HTTPException(status_code=404, detail="Message not found")
-
-    from app.models.message import Feedback
 
     fb_res = await db.execute(
         select(Feedback).where(

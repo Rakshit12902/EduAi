@@ -10,7 +10,9 @@ from groq import AsyncGroq
 from qdrant_client.models import FieldCondition, Filter, MatchValue
 
 from app.core.config import settings
+from app.core.gemini_client import get_gemini_client
 from app.core.qdrant import COLLECTION_NAME, qdrant_client
+from app.core.text_utils import sanitize_untrusted_text
 from app.core.token_budget import (
     estimate_tokens,
     get_budget,
@@ -28,9 +30,6 @@ EMBED_QUERY_MAX_CHARS = 2000
 SCROLL_PAGE_SIZE = 250
 SCROLL_MAX_POINTS = 2000
 SCROLL_TIMEOUT_SECONDS = 15.0
-
-_gemini_client_cache: Optional[Any] = None
-_gemini_client_key: Optional[str] = None
 
 _SPECIFIC_SCOPE_RE = re.compile(
     r"\b(?:"
@@ -69,7 +68,6 @@ _LEGACY_PAGE_RE = re.compile(
     re.IGNORECASE,
 )
 _SOURCE_TAG_ESCAPE_RE = re.compile(r"<(\s*/?\s*source\b)", re.IGNORECASE)
-_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 LANG_MAP: Dict[str, str] = {
     "en": "English",
@@ -115,16 +113,7 @@ class RetrievedChunk:
 
 def _get_gemini_client() -> Any:
     """Return a lazily cached Gemini client for the current GEMINI_API_KEY."""
-    global _gemini_client_cache, _gemini_client_key
-    api_key = settings.GEMINI_API_KEY
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY is not configured.")
-    if _gemini_client_cache is None or _gemini_client_key != api_key:
-        from google import genai
-
-        _gemini_client_cache = genai.Client(api_key=api_key)
-        _gemini_client_key = api_key
-    return _gemini_client_cache
+    return get_gemini_client(api_key=settings.GEMINI_API_KEY, required=True)
 
 
 def init_models() -> None:
@@ -178,14 +167,7 @@ def _doc_group_key(payload: Dict[str, Any]) -> str:
 
 def sanitize_header_field(value: Any, max_len: int = 120) -> str:
     """Sanitize untrusted metadata (filename, locator) placed inside prompt source headers."""
-    text = str(value or "")
-    text = _CTRL_CHARS_RE.sub(" ", text)
-    for ch in ("[", "]", "|", "<", ">", '"', "`"):
-        text = text.replace(ch, "")
-    text = re.sub(r"\s+", " ", text).strip()
-    if len(text) > max_len:
-        text = text[:max_len].rstrip()
-    return text
+    return sanitize_untrusted_text(value, max_len=max_len)
 
 
 def _escape_source_body(text: str) -> str:
@@ -243,6 +225,7 @@ def format_chunk_for_prompt(tag: str, chunk: Any, max_tokens: Optional[int] = No
                 start_s = int(start_raw)
                 end_s = int(end_raw)
                 if end_s > start_s:
+                    # Deferred import keeps app.core independent from app.services at module load.
                     from app.services.youtube_utils import format_timestamp
 
                     s_fmt = format_timestamp(start_s)

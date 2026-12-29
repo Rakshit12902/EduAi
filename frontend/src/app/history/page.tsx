@@ -5,6 +5,8 @@ import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import axios from 'axios'
+import { apiUrl, getAuthHeaders } from '@/lib/api'
+import { formatRelativeTime, getUserDisplayName } from '@/lib/format'
 import { supabase } from '@/lib/supabase'
 import { Sidebar } from '@/components/layout/Sidebar'
 import { UserMenu } from '@/components/layout/UserMenu'
@@ -47,33 +49,12 @@ function getTopicBadge(title: string) {
   return { label: 'General Study', bg: 'bg-slate-100 dark:bg-slate-800', text: 'text-slate-700 dark:text-slate-300', border: 'border-slate-200 dark:border-slate-700' }
 }
 
-function formatRelativeDate(dateString?: string | null) {
-  if (!dateString) return 'Recent'
-  try {
-    const date = new Date(dateString)
-    const now = new Date()
-    const diffMs = now.getTime() - date.getTime()
-    const diffMins = Math.floor(diffMs / 60000)
-
-    if (diffMins < 2) return 'Just now'
-    if (diffMins < 60) return `${diffMins}m ago`
-    
-    const diffHours = Math.floor(diffMins / 60)
-    if (diffHours < 24) return `${diffHours}h ago`
-
-    const diffDays = Math.floor(diffHours / 24)
-    if (diffDays === 1) return 'Yesterday'
-    if (diffDays < 7) return `${diffDays}d ago`
-
-    return date.toLocaleDateString(undefined, {
-      month: 'short',
-      day: 'numeric',
-      year: date.getFullYear() !== now.getFullYear() ? 'numeric' : undefined
-    })
-  } catch {
-    return 'Recent'
-  }
-}
+const TIME_FILTERS: { id: 'all' | 'today' | '7days' | '30days'; label: string }[] = [
+  { id: 'all', label: 'All' },
+  { id: 'today', label: 'Today' },
+  { id: '7days', label: '7 Days' },
+  { id: '30days', label: '30 Days' },
+]
 
 export default function HistoryPage() {
   const router = useRouter()
@@ -88,13 +69,10 @@ export default function HistoryPage() {
 
   const createChatMutation = useMutation({
     mutationFn: async () => {
-      const { data: { session } } = await supabase.auth.getSession()
-      if (!session) throw new Error('No session')
-      
-      const res = await axios.post(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/chats/`, 
-        { title: 'New Chat' },
-        { headers: { Authorization: `Bearer ${session.access_token}` } }
-      )
+      const headers = await getAuthHeaders()
+      if (!headers) throw new Error('No session')
+
+      const res = await axios.post(apiUrl('/api/v1/chats/'), { title: 'New Chat' }, { headers })
       return res.data
     },
     onSuccess: (data) => {
@@ -122,13 +100,7 @@ export default function HistoryPage() {
           return
         }
         if (session?.user) {
-          const user = session.user
-          if (user.user_metadata?.full_name) {
-            setUserName(user.user_metadata.full_name.split(' ')[0])
-          } else if (user.email) {
-            const namePart = user.email.split('@')[0]
-            setUserName(namePart.charAt(0).toUpperCase() + namePart.slice(1))
-          }
+          setUserName(getUserDisplayName(session.user))
         }
       }
     }
@@ -137,18 +109,13 @@ export default function HistoryPage() {
   }, [router])
 
   // Dynamic Query to fetch all real user chats
-  const { data: chats, isLoading, refetch } = useQuery<Chat[]>({
+  const { data: chats, isLoading } = useQuery<Chat[]>({
     queryKey: ['chats'],
     queryFn: async () => {
-      const { data: { session } } = await supabase.auth.getSession()
-      if (!session) return []
+      const headers = await getAuthHeaders()
+      if (!headers) return []
 
-      const res = await axios.get(
-        `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/chats/?limit=100`,
-        {
-          headers: { Authorization: `Bearer ${session.access_token}` }
-        }
-      )
+      const res = await axios.get(apiUrl('/api/v1/chats/?limit=100'), { headers })
       return res.data as Chat[]
     }
   })
@@ -156,15 +123,10 @@ export default function HistoryPage() {
   // Delete mutation
   const deleteMutation = useMutation({
     mutationFn: async (chatId: string) => {
-      const { data: { session } } = await supabase.auth.getSession()
-      if (!session) throw new Error('No session')
+      const headers = await getAuthHeaders()
+      if (!headers) throw new Error('No session')
 
-      await axios.delete(
-        `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/chats/${chatId}`,
-        {
-          headers: { Authorization: `Bearer ${session.access_token}` }
-        }
-      )
+      await axios.delete(apiUrl(`/api/v1/chats/${chatId}`), { headers })
       return chatId
     },
     onSuccess: () => {
@@ -238,8 +200,6 @@ export default function HistoryPage() {
     const oneWeekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000
     return chats.filter((c) => new Date(c.last_message_at || c.created_at || 0).getTime() > oneWeekAgo).length
   }, [chats])
-
-  const userInitial = (userName || 'R').charAt(0).toUpperCase()
 
   return (
     <div className="flex h-screen bg-[#f8fafc] dark:bg-slate-950 overflow-hidden">
@@ -415,53 +375,26 @@ export default function HistoryPage() {
             <div className="flex items-center gap-2 flex-wrap">
               {/* Time Filter Tabs */}
               <div className="flex items-center bg-slate-100 dark:bg-slate-800 p-1 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-400">
-                <button
-                  onClick={() => setTimeFilter('all')}
-                  className={`px-3 py-1.5 rounded-lg transition-all cursor-pointer ${
-                    timeFilter === 'all'
-                      ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-2xs font-bold'
-                      : 'hover:text-slate-900 dark:hover:text-slate-200'
-                  }`}
-                >
-                  All
-                </button>
-                <button
-                  onClick={() => setTimeFilter('today')}
-                  className={`px-3 py-1.5 rounded-lg transition-all cursor-pointer ${
-                    timeFilter === 'today'
-                      ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-2xs font-bold'
-                      : 'hover:text-slate-900 dark:hover:text-slate-200'
-                  }`}
-                >
-                  Today
-                </button>
-                <button
-                  onClick={() => setTimeFilter('7days')}
-                  className={`px-3 py-1.5 rounded-lg transition-all cursor-pointer ${
-                    timeFilter === '7days'
-                      ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-2xs font-bold'
-                      : 'hover:text-slate-900 dark:hover:text-slate-200'
-                  }`}
-                >
-                  7 Days
-                </button>
-                <button
-                  onClick={() => setTimeFilter('30days')}
-                  className={`px-3 py-1.5 rounded-lg transition-all cursor-pointer ${
-                    timeFilter === '30days'
-                      ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-2xs font-bold'
-                      : 'hover:text-slate-900 dark:hover:text-slate-200'
-                  }`}
-                >
-                  30 Days
-                </button>
+                {TIME_FILTERS.map((tab) => (
+                  <button
+                    key={tab.id}
+                    onClick={() => setTimeFilter(tab.id)}
+                    className={`px-3 py-1.5 rounded-lg transition-all cursor-pointer ${
+                      timeFilter === tab.id
+                        ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-2xs font-bold'
+                        : 'hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
               </div>
 
               {/* Sort Dropdown */}
               <div className="relative">
                 <select
                   value={sortBy}
-                  onChange={(e) => setSortBy(e.target.value as any)}
+                  onChange={(e) => setSortBy(e.target.value as 'recent' | 'newest' | 'alpha')}
                   className="bg-slate-50 dark:bg-slate-800 border border-slate-200/90 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 outline-none hover:bg-white dark:hover:bg-slate-750 focus:ring-2 focus:ring-emerald-500/20 cursor-pointer"
                 >
                   <option value="recent">Recently Active</option>
@@ -550,7 +483,7 @@ export default function HistoryPage() {
             {/* Dynamic Chat Items */}
             {!isLoading && filteredChats.map((chat) => {
               const badge = getTopicBadge(chat.title)
-              const relativeTime = formatRelativeDate(chat.last_message_at || chat.created_at)
+              const relativeTime = formatRelativeTime(chat.last_message_at || chat.created_at, { compact: true })
               const isDeleting = deletingId === chat.id
 
               return (

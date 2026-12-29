@@ -8,11 +8,11 @@ from typing import Any, Optional
 from fastapi import HTTPException, status
 
 from app.core.config import settings
+from app.core.text_utils import scrub_credentials as _scrub_credentials
 
 logger = logging.getLogger(__name__)
 
 ALLOWED_BUCKETS = frozenset({"chat_msg", "video_ingest", "video_visual", "doc_upload"})
-_CREDENTIAL_URL_RE = re.compile(r"://[^\s/@]+@")
 REDIS_TIMEOUT_SECONDS = 2.0
 REDIS_FAILURE_COOLDOWN_SECONDS = 30.0
 
@@ -60,10 +60,6 @@ class RateLimitResult:
     allowed: bool
     retry_after: int = 0
     backend: str = "disabled"  # "redis" | "disabled" | "fail_open"
-
-
-def _scrub_credentials(text: str) -> str:
-    return _CREDENTIAL_URL_RE.sub("://[REDACTED]@", text or "")
 
 
 _SSL_CERT_NONE_RE = re.compile(r"([?&]ssl_cert_reqs=)CERT_NONE(?=&|$)", re.IGNORECASE)

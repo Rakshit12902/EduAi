@@ -5,6 +5,8 @@ import Link from 'next/link'
 import { useSearchParams, useRouter } from 'next/navigation'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import axios from 'axios'
+import { apiUrl, getAuthHeaders } from '@/lib/api'
+import { getUserDisplayName } from '@/lib/format'
 import { supabase } from '@/lib/supabase'
 
 import ChatInput from '@/components/chat/ChatInput'
@@ -28,6 +30,54 @@ type Message = {
   sources?: MessageSource[]
 }
 
+interface SseEventData {
+  type?: 'token' | 'sources'
+  text?: string
+  sources?: MessageSource[]
+  answer_type?: 'document' | 'general'
+  error?: string
+}
+
+function processSseLine(line: string, onEvent: (event: SseEventData) => void): boolean {
+  const trimmed = line.trim()
+  if (!trimmed || trimmed.startsWith(':') || !trimmed.startsWith('data: ')) return false
+  const dataStr = trimmed.substring(6).trim()
+  if (dataStr === '[DONE]') return true
+  try {
+    onEvent(JSON.parse(dataStr) as SseEventData)
+  } catch (e) {
+    console.error('Error parsing SSE JSON chunk:', dataStr, e)
+  }
+  return false
+}
+
+async function readChatSseStream(
+  body: ReadableStream<Uint8Array>,
+  onEvent: (event: SseEventData) => void
+): Promise<void> {
+  const reader = body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  let buffer = ''
+
+  while (true) {
+    const { value, done } = await reader.read()
+    if (done) break
+
+    buffer += decoder.decode(value, { stream: true })
+    const lines = buffer.split('\n')
+    buffer = lines.pop() || ''
+
+    for (const line of lines) {
+      if (processSseLine(line, onEvent)) return
+    }
+  }
+
+  buffer += decoder.decode()
+  if (buffer.trim()) {
+    processSseLine(buffer, onEvent)
+  }
+}
+
 export default function ChatPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params)
   const searchParams = useSearchParams()
@@ -43,7 +93,6 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
   const [activeModel, setActiveModel] = useState<string>('gemini-3.8-flash')
 
   const messagesContainerRef = useRef<HTMLDivElement>(null)
-  const messagesEndRef = useRef<HTMLDivElement>(null)
   const hasAutoSent = useRef(false)
   const isStreamingRef = useRef(false)
 
@@ -51,14 +100,12 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
   const { data: settingsData } = useQuery({
     queryKey: ['user_settings'],
     queryFn: async () => {
-      const { data: { session } } = await supabase.auth.getSession()
-      if (!session) return null
+      const headers = await getAuthHeaders()
+      if (!headers) return null
       try {
-        const res = await axios.get(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/settings/`, {
-          headers: { Authorization: `Bearer ${session.access_token}` }
-        })
+        const res = await axios.get(apiUrl('/api/v1/settings/'), { headers })
         return res.data
-      } catch (err) {
+      } catch {
         return null
       }
     }
@@ -72,14 +119,10 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
 
   const updateModelMutation = useMutation({
     mutationFn: async (newModel: string) => {
-      const { data: { session } } = await supabase.auth.getSession()
-      if (!session) return
+      const headers = await getAuthHeaders()
+      if (!headers) return
       try {
-        await axios.patch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/settings/`, {
-          llm_model: newModel
-        }, {
-          headers: { Authorization: `Bearer ${session.access_token}` }
-        })
+        await axios.patch(apiUrl('/api/v1/settings/'), { llm_model: newModel }, { headers })
       } catch (e) {
         console.error('Failed to sync model to backend settings:', e)
       }
@@ -97,28 +140,21 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
   // Fetch current user details
   useEffect(() => {
     supabase.auth.getUser().then(({ data: { user } }) => {
-      if (user?.user_metadata?.full_name) {
-        setUserName(user.user_metadata.full_name.split(' ')[0])
-      } else if (user?.email) {
-        const namePart = user.email.split('@')[0]
-        setUserName(namePart.charAt(0).toUpperCase() + namePart.slice(1))
-      }
+      setUserName(getUserDisplayName(user))
     })
   }, [])
 
   const { data: chat } = useQuery({
     queryKey: ['chat', id],
     queryFn: async () => {
-      const { data: { session } } = await supabase.auth.getSession()
-      if (!session) return null
+      const headers = await getAuthHeaders()
+      if (!headers) return null
       
       try {
-        const res = await axios.get(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/chats/${id}`, {
-          headers: { Authorization: `Bearer ${session.access_token}` }
-        })
+        const res = await axios.get(apiUrl(`/api/v1/chats/${id}`), { headers })
         return res.data as Chat
-      } catch (err: any) {
-        if (err.response?.status === 404) {
+      } catch (err: unknown) {
+        if (axios.isAxiosError(err) && err.response?.status === 404) {
           router.push('/dashboard')
         }
         throw err
@@ -137,12 +173,9 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
   // Update chat title mutation
   const updateTitleMutation = useMutation({
     mutationFn: async (newTitle: string) => {
-      const { data: { session } } = await supabase.auth.getSession()
-      if (!session) return
-      await axios.patch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/chats/${id}`, 
-        { title: newTitle },
-        { headers: { Authorization: `Bearer ${session.access_token}` } }
-      )
+      const headers = await getAuthHeaders()
+      if (!headers) return
+      await axios.patch(apiUrl(`/api/v1/chats/${id}`), { title: newTitle }, { headers })
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['chat', id] })
@@ -164,12 +197,10 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
     const fetchMessages = async () => {
       if (isStreamingRef.current) return
 
-      const { data: { session } } = await supabase.auth.getSession()
-      if (!session) return
+      const headers = await getAuthHeaders()
+      if (!headers) return
       try {
-        const res = await axios.get(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/chats/${id}/messages/`, {
-          headers: { Authorization: `Bearer ${session.access_token}` }
-        })
+        const res = await axios.get(apiUrl(`/api/v1/chats/${id}/messages/`), { headers })
         if (!isStreamingRef.current) {
           setMessages(res.data)
         }
@@ -200,8 +231,8 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
     modelOrReplaceUrl?: string,
     optionalReplaceUrl?: string
   ) => {
-    const { data: { session } } = await supabase.auth.getSession()
-    if (!session) return
+    const headers = await getAuthHeaders()
+    if (!headers) return
 
     let modelToUse = activeModel || 'gemini-3.8-flash'
     let replaceUrl = optionalReplaceUrl
@@ -226,15 +257,14 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
     }
 
     try {
-      const response = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/chats/${id}/messages/`, {
+      const response = await fetch(apiUrl(`/api/v1/chats/${id}/messages/`), {
         method: 'POST',
         headers: {
+          ...headers,
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${session.access_token}`
         },
         body: JSON.stringify({ role: 'user', content: query, model: modelToUse })
       })
-
 
       if (!response.ok) {
         const errorText = await response.text()
@@ -243,56 +273,27 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
 
       if (!response.body) throw new Error('No response body received from server')
 
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder('utf-8')
-      let buffer = ''
-      
-      while (true) {
-        const { value, done } = await reader.read()
-        if (done) break
-        
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split('\n')
-        buffer = lines.pop() || ''
-        
-        for (const line of lines) {
-          const trimmed = line.trim()
-          if (!trimmed || trimmed.startsWith(':')) continue
-          
-          if (trimmed.startsWith('data: ')) {
-            const dataStr = trimmed.substring(6).trim()
-            if (dataStr === '[DONE]') break
-            
-            try {
-              const data = JSON.parse(dataStr)
-              
-              if (data.error) {
-                setMessages(prev => prev.map(msg => 
-                  msg.id === tempAssistantId 
-                    ? { ...msg, content: (msg.content ? msg.content + '\n\n' : '') + `**Error:** ${data.error}` } 
-                    : msg
-                ))
-              } else if (data.type === 'sources') {
-                setMessages(prev => prev.map(msg => 
-                  msg.id === tempAssistantId ? { ...msg, sources: data.sources, answer_type: data.answer_type } : msg
-                ))
-              } else if (data.type === 'token' && data.text) {
-                setMessages(prev => prev.map(msg => 
-                  msg.id === tempAssistantId ? { ...msg, content: msg.content + data.text } : msg
-                ))
-              }
-            } catch (e) {
-              console.error("Error parsing SSE JSON chunk:", dataStr, e)
-            }
-          }
+      await readChatSseStream(response.body, (data) => {
+        if (data.error) {
+          setMessages(prev => prev.map(msg =>
+            msg.id === tempAssistantId
+              ? { ...msg, content: (msg.content ? msg.content + '\n\n' : '') + `**Error:** ${data.error}` }
+              : msg
+          ))
+        } else if (data.type === 'sources') {
+          setMessages(prev => prev.map(msg =>
+            msg.id === tempAssistantId ? { ...msg, sources: data.sources, answer_type: data.answer_type } : msg
+          ))
+        } else if (data.type === 'token' && data.text) {
+          setMessages(prev => prev.map(msg =>
+            msg.id === tempAssistantId ? { ...msg, content: msg.content + data.text } : msg
+          ))
         }
-      }
+      })
       
       // Sync complete message list from database after streaming completes
       try {
-        const res = await axios.get(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/chats/${id}/messages/`, {
-          headers: { Authorization: `Bearer ${session.access_token}` }
-        })
+        const res = await axios.get(apiUrl(`/api/v1/chats/${id}/messages/`), { headers })
         if (res.data && res.data.length > 0) {
           setMessages(res.data)
         }
@@ -300,16 +301,17 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
         console.error("Failed to sync final messages from server:", syncErr)
       }
 
-    } catch (error: any) {
+    } catch (error: unknown) {
       console.error("Chat streaming error:", error)
-      setMessages(prev => prev.map(msg => 
-        msg.id === tempAssistantId ? { ...msg, content: msg.content + `\n\n**Error:** Failed to connect to server: ${error?.message || error}` } : msg
+      const detail = error instanceof Error ? error.message : String(error)
+      setMessages(prev => prev.map(msg =>
+        msg.id === tempAssistantId ? { ...msg, content: msg.content + `\n\n**Error:** Failed to connect to server: ${detail}` } : msg
       ))
     } finally {
       isStreamingRef.current = false
       setIsTyping(false)
     }
-  }, [id, router])
+  }, [id, router, activeModel])
 
   const handleRegenerate = useCallback((assistantIndex: number) => {
     if (isTyping) return
@@ -462,7 +464,6 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
                 isRegenerating={isTyping && idx === messages.length - 1}
               />
             ))}
-            <div ref={messagesEndRef} />
           </div>
         )}
       </div>

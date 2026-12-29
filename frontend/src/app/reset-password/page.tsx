@@ -17,25 +17,21 @@ export default function ResetPasswordPage() {
 
   useEffect(() => {
     // Check if user reached this page via a password recovery email link
-    const checkRecovery = async () => {
-      // Supabase passes recovery tokens in the URL hash (#access_token=...&type=recovery)
-      if (typeof window !== "undefined" && window.location.hash.includes("type=recovery")) {
+    // Supabase passes recovery tokens in the URL hash (#access_token=...&type=recovery)
+    if (typeof window !== "undefined" && window.location.hash.includes("type=recovery")) {
+      setIsRecoveryMode(true);
+    }
+
+    // Listen to auth state changes for PASSWORD_RECOVERY event and clean up on unmount
+    const { data: authListener } = supabase.auth.onAuthStateChange((event) => {
+      if (event === "PASSWORD_RECOVERY") {
         setIsRecoveryMode(true);
       }
+    });
 
-      // Also listen to auth state changes for PASSWORD_RECOVERY event
-      const { data: authListener } = supabase.auth.onAuthStateChange(async (event) => {
-        if (event === "PASSWORD_RECOVERY") {
-          setIsRecoveryMode(true);
-        }
-      });
-
-      return () => {
-        authListener.subscription.unsubscribe();
-      };
+    return () => {
+      authListener.subscription.unsubscribe();
     };
-
-    checkRecovery();
   }, []);
 
   // Handler 1: Send Password Reset Link

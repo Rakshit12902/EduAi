@@ -1,15 +1,21 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+import logging
+import uuid
+from typing import List
+
+from fastapi import APIRouter, Depends, Query, status
+from qdrant_client.http.models import FieldCondition, Filter, MatchValue
+from sqlalchemy import desc
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy import desc
-from typing import List
-import uuid
 
-from app.api.deps import get_db, get_current_user
-from app.models.user import UserProfile
+from app.api.deps import get_current_user, get_db, verify_chat_ownership
+from app.core.aws import delete_s3_prefix
+from app.core.qdrant import COLLECTION_NAME, qdrant_client
 from app.models.chat import Chat
-from app.schemas.chat import ChatCreate, ChatUpdate, ChatResponse
+from app.models.user import UserProfile
+from app.schemas.chat import ChatCreate, ChatResponse, ChatUpdate
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 @router.post("/", response_model=ChatResponse, status_code=status.HTTP_201_CREATED)
@@ -38,7 +44,7 @@ async def read_chats(
 ):
     query = select(Chat).where(Chat.user_id == current_user.id)
     if not include_archived:
-        query = query.where(Chat.is_archived == False)
+        query = query.where(Chat.is_archived.is_(False))
     
     query = query.order_by(desc(Chat.last_message_at).nulls_last(), desc(Chat.created_at))
     query = query.offset(skip).limit(limit)
@@ -54,10 +60,7 @@ async def update_chat(
     db: AsyncSession = Depends(get_db),
     current_user: UserProfile = Depends(get_current_user)
 ):
-    result = await db.execute(select(Chat).where(Chat.id == chat_id, Chat.user_id == current_user.id))
-    chat = result.scalars().first()
-    if not chat:
-        raise HTTPException(status_code=404, detail="Chat not found")
+    chat = await verify_chat_ownership(db, chat_id, current_user.id)
     
     update_data = chat_in.model_dump(exclude_unset=True)
     for field, value in update_data.items():
@@ -67,20 +70,13 @@ async def update_chat(
     await db.refresh(chat)
     return chat
 
-import logging
-
-logger = logging.getLogger(__name__)
-
 @router.get("/{chat_id}", response_model=ChatResponse)
 async def read_chat(
     chat_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
     current_user: UserProfile = Depends(get_current_user)
 ):
-    result = await db.execute(select(Chat).where(Chat.id == chat_id, Chat.user_id == current_user.id))
-    chat = result.scalars().first()
-    if not chat:
-        raise HTTPException(status_code=404, detail="Chat not found")
+    chat = await verify_chat_ownership(db, chat_id, current_user.id)
     return chat
 
 @router.delete("/{chat_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -89,32 +85,27 @@ async def delete_chat(
     db: AsyncSession = Depends(get_db),
     current_user: UserProfile = Depends(get_current_user)
 ):
-    result = await db.execute(select(Chat).where(Chat.id == chat_id, Chat.user_id == current_user.id))
-    chat = result.scalars().first()
-    if not chat:
-        raise HTTPException(status_code=404, detail="Chat not found")
+    chat = await verify_chat_ownership(db, chat_id, current_user.id)
         
     # Delete uploaded document files from S3
     try:
-        from app.core.aws import delete_s3_prefix
         delete_s3_prefix(f"{current_user.id}/{chat_id}")
     except Exception as e:
-        logger.error(f"Error cleaning up S3 storage for chat {chat_id}: {e}")
+        logger.error("Error cleaning up S3 storage for chat %s: %s", chat_id, e)
 
     # Delete vector points from Qdrant
     try:
-        from app.core.qdrant import qdrant_client, COLLECTION_NAME
-        from qdrant_client.http.models import Filter, FieldCondition, MatchValue
         await qdrant_client.delete(
             collection_name=COLLECTION_NAME,
             points_selector=Filter(
                 must=[
-                    FieldCondition(key="chat_id", match=MatchValue(value=str(chat_id)))
+                    FieldCondition(key="user_id", match=MatchValue(value=str(current_user.id))),
+                    FieldCondition(key="chat_id", match=MatchValue(value=str(chat_id))),
                 ]
-            )
+            ),
         )
     except Exception as e:
-        logger.error(f"Error cleaning up Qdrant vectors for chat {chat_id}: {e}")
+        logger.error("Error cleaning up Qdrant vectors for chat %s: %s", chat_id, e)
 
     await db.delete(chat)
     await db.commit()

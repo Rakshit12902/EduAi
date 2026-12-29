@@ -7,11 +7,117 @@ interface LandingPageProps {
   initialSection?: string
 }
 
+type FeatureCategory = 'all' | 'rag' | 'workspaces' | 'ai' | 'security'
+
+const NAV_ITEMS = ['Home', 'Features', 'How It Works', 'Use Cases', 'FAQ', 'About']
+
+const ROUTE_MAP: Record<string, string> = {
+  'Home': '/',
+  'Features': '/features',
+  'How It Works': '/how-it-works',
+  'Use Cases': '/use-cases',
+  'FAQ': '/faq',
+  'About': '/about',
+}
+
+const SECTION_IDS = [
+  { id: 'home', name: 'Home' },
+  { id: 'features', name: 'Features' },
+  { id: 'how-it-works', name: 'How It Works' },
+  { id: 'use-cases', name: 'Use Cases' },
+  { id: 'faq', name: 'FAQ' },
+  { id: 'about', name: 'About' },
+]
+
+const USE_CASES = [
+  {
+    icon: '🎓',
+    title: 'College Students',
+    tagline: 'Study smarter. Perform better.',
+    bullets: ['Understand complex concepts', 'Prepare for exams', 'Summarize lecture notes', 'Get instant doubt resolution'],
+    img: '/images/role-students.jpg',
+    alt: 'College Students Illustration',
+    cardBg: 'bg-[#f4f7ff] border-blue-100/90',
+    iconBg: 'bg-blue-100/80 text-blue-600',
+    hoverText: 'group-hover:text-blue-600',
+    checkBg: 'bg-blue-100 text-blue-600',
+  },
+  {
+    icon: '👩‍🏫',
+    title: 'Educators',
+    tagline: 'Teach with the power of AI.',
+    bullets: ['Create study materials', 'Generate explanations', 'Find real-world examples', 'Support diverse learning styles'],
+    img: '/images/role-educator.jpg',
+    alt: 'Educators Illustration',
+    cardBg: 'bg-[#faf7ff] border-purple-100/90',
+    iconBg: 'bg-purple-100/80 text-purple-600',
+    hoverText: 'group-hover:text-purple-600',
+    checkBg: 'bg-purple-100 text-purple-600',
+  },
+  {
+    icon: '📖',
+    title: 'Self Learners',
+    tagline: 'Explore. Ask. Learn anything.',
+    bullets: ['Learn at your own pace', 'Dive deep into new topics', 'Get simplified explanations', 'Build your knowledge library'],
+    img: '/images/role-self-learner.jpg',
+    alt: 'Self Learners Illustration',
+    cardBg: 'bg-[#fff5f8] border-pink-100/90',
+    iconBg: 'bg-pink-100/80 text-pink-600',
+    hoverText: 'group-hover:text-pink-600',
+    checkBg: 'bg-pink-100 text-pink-600',
+  },
+  {
+    icon: '📊',
+    title: 'Competitive Aspirants',
+    tagline: 'Focus. Practice. Improve.',
+    bullets: ['Clarify difficult topics', 'Solve doubts with sources', 'Get topic-wise explanations', 'Strengthen weak areas'],
+    img: '/images/role-aspirant.jpg',
+    alt: 'Competitive Aspirants Illustration',
+    cardBg: 'bg-[#f4fbf7] border-emerald-100/90',
+    iconBg: 'bg-emerald-100/80 text-emerald-600',
+    hoverText: 'group-hover:text-emerald-600',
+    checkBg: 'bg-emerald-100 text-emerald-600',
+  },
+  {
+    icon: '💼',
+    title: 'Professionals',
+    tagline: 'Upskill. Stay ahead.',
+    bullets: ['Learn new tools & concepts', 'Understand tech docs', 'Get quick, reliable answers', 'Save time with summaries'],
+    img: '/images/role-professional.jpg',
+    alt: 'Professionals Illustration',
+    cardBg: 'bg-[#f0f7ff] border-sky-100/90',
+    iconBg: 'bg-sky-100/80 text-sky-600',
+    hoverText: 'group-hover:text-sky-600',
+    checkBg: 'bg-sky-100 text-sky-600',
+  },
+  {
+    icon: '💡',
+    title: 'Lifelong Learners',
+    tagline: 'Because learning never stops.',
+    bullets: ['Explore new interests', 'Learn anytime, anywhere', 'Get simple, clear explanations', 'Stay curious and keep growing'],
+    img: '/images/role-lifelong.jpg',
+    alt: 'Lifelong Learners Illustration',
+    cardBg: 'bg-[#fffbf0] border-amber-100/90',
+    iconBg: 'bg-amber-100/80 text-amber-600',
+    hoverText: 'group-hover:text-amber-600',
+    checkBg: 'bg-amber-100 text-amber-600',
+  },
+]
+
+const FAQ_ITEMS = [
+  { q: 'What is EduAI?', a: 'EduAI is an AI-powered learning assistant that helps you understand your study materials. You can upload PDFs, notes, slides, or other documents and ask questions to get clear, accurate answers with source references.', icon: '📖', iconBg: 'bg-indigo-100 text-indigo-600' },
+  { q: 'What types of documents can I upload?', a: 'You can upload PDF files, Microsoft Word documents (.docx), PowerPoint presentations (.pptx), plain text files (.txt), and Markdown notes.', icon: '📄', iconBg: 'bg-blue-100 text-blue-600' },
+  { q: 'Is my data safe and private?', a: 'Yes, absolutely. Your uploaded documents and chat history are isolated strictly to your account. We never use your private study materials to train public AI models.', icon: '🛡️', iconBg: 'bg-indigo-100 text-indigo-600' },
+  { q: 'Can I create multiple chat spaces?', a: 'Yes! You can create dedicated chat spaces for different subjects, courses, or projects, each with its own uploaded documents and memory context.', icon: '💬', iconBg: 'bg-purple-100 text-purple-600' },
+  { q: 'Does EduAI remember my previous chats?', a: 'Yes, EduAI preserves full chat history within each dedicated chat space so you can return anytime and pick up right where you left off.', icon: '🕒', iconBg: 'bg-sky-100 text-sky-600' },
+  { q: 'Is EduAI free to use?', a: 'EduAI is completely free to get started with generous document processing and query quotas. Premium tiers are available for heavy research workloads.', icon: '🌟', iconBg: 'bg-pink-100 text-pink-600' },
+]
+
 export default function LandingPage({ initialSection }: LandingPageProps = {}) {
   const [activeTab, setActiveTab] = useState('Home')
   const [videoModalOpen, setVideoModalOpen] = useState(false)
   const [openFaq, setOpenFaq] = useState<number | null>(null)
-  const [selectedFeatureCategory, setSelectedFeatureCategory] = useState<'all' | 'rag' | 'workspaces' | 'ai' | 'security'>('all')
+  const [selectedFeatureCategory, setSelectedFeatureCategory] = useState<FeatureCategory>('all')
   useEffect(() => {
     if (videoModalOpen) {
       document.body.style.overflow = 'hidden'
@@ -22,17 +128,6 @@ export default function LandingPage({ initialSection }: LandingPageProps = {}) {
       document.body.style.overflow = ''
     }
   }, [videoModalOpen])
-
-  const navItems = ['Home', 'Features', 'How It Works', 'Use Cases', 'FAQ', 'About']
-
-  const routeMap: Record<string, string> = {
-    'Home': '/',
-    'Features': '/features',
-    'How It Works': '/how-it-works',
-    'Use Cases': '/use-cases',
-    'FAQ': '/faq',
-    'About': '/about'
-  }
 
   useEffect(() => {
     // If an initial section or hash is provided, scroll smoothly to that section on mount
@@ -52,15 +147,6 @@ export default function LandingPage({ initialSection }: LandingPageProps = {}) {
       window.history.replaceState(null, '', window.location.pathname)
     }
 
-    const sectionIds = [
-      { id: 'home', name: 'Home' },
-      { id: 'features', name: 'Features' },
-      { id: 'how-it-works', name: 'How It Works' },
-      { id: 'use-cases', name: 'Use Cases' },
-      { id: 'faq', name: 'FAQ' },
-      { id: 'about', name: 'About' },
-    ]
-
     const handleScroll = () => {
       if (window.location.hash) {
         window.history.replaceState(null, '', window.location.pathname)
@@ -72,7 +158,7 @@ export default function LandingPage({ initialSection }: LandingPageProps = {}) {
       if (window.scrollY < 100) {
         currentSection = 'Home'
       } else {
-        for (const section of sectionIds) {
+        for (const section of SECTION_IDS) {
           const el = document.getElementById(section.id)
           if (el) {
             const top = el.offsetTop
@@ -84,7 +170,7 @@ export default function LandingPage({ initialSection }: LandingPageProps = {}) {
       }
       setActiveTab(currentSection)
 
-      const targetPath = routeMap[currentSection] || '/'
+      const targetPath = ROUTE_MAP[currentSection] || '/'
       if (window.location.pathname !== targetPath) {
         window.history.replaceState(null, '', targetPath)
       }
@@ -192,32 +278,9 @@ export default function LandingPage({ initialSection }: LandingPageProps = {}) {
     ? detailedFeatures
     : detailedFeatures.filter(f => f.category === selectedFeatureCategory)
 
-  const faqs = [
-    {
-      q: 'How does EduAI extract answers from my documents?',
-      a: 'EduAI uses Retrieval-Augmented Generation (RAG). When you upload a PDF or text file, it chunks the document into vector embeddings using Qdrant. When you ask a question, EduAI retrieves only the relevant passages and generates a precise answer with page citations.'
-    },
-    {
-      q: 'What file formats are supported?',
-      a: 'EduAI supports PDF (.pdf), Microsoft Word (.docx), PowerPoint (.pptx), Markdown (.md), Plain Text (.txt), and Images (PNG, JPG, WEBP).'
-    },
-    {
-      q: 'Is my study data secure and private?',
-      a: 'Yes, absolutely. All uploaded documents are isolated by your user account and chat workspace. We never use your private study materials to train public AI models.'
-    },
-    {
-      q: 'Can I organize chats by subjects or courses?',
-      a: 'Yes! You can create unlimited dedicated chat spaces for different subjects (e.g., Computer Networks, Biology, Calculus) with specific document attachments.'
-    },
-    {
-      q: 'Is EduAI free to get started?',
-      a: 'EduAI is free to get started with generous document processing and chat query quotas. Upgrade options are available for heavy research workloads.'
-    }
-  ]
-
   const handleNavClick = (item: string) => {
     setActiveTab(item)
-    const targetPath = routeMap[item] || '/'
+    const targetPath = ROUTE_MAP[item] || '/'
     if (window.location.pathname !== targetPath) {
       window.history.replaceState(null, '', targetPath)
     }
@@ -267,7 +330,7 @@ export default function LandingPage({ initialSection }: LandingPageProps = {}) {
 
           {/* Navigation Items (Integrated Single-Page Scroll Pills) */}
           <nav className="hidden md:flex items-center gap-1 bg-white/90 backdrop-blur-sm p-1.5 rounded-full border border-slate-200/70 shadow-xs">
-            {navItems.map((item) => {
+            {NAV_ITEMS.map((item) => {
               const isActive = activeTab === item
               return (
                 <button
@@ -628,7 +691,7 @@ export default function LandingPage({ initialSection }: LandingPageProps = {}) {
                 ].map(cat => (
                   <button
                     key={cat.id}
-                    onClick={() => setSelectedFeatureCategory(cat.id as any)}
+                    onClick={() => setSelectedFeatureCategory(cat.id as FeatureCategory)}
                     className={`px-4 py-1.5 rounded-full text-xs font-bold transition-all cursor-pointer ${
                       selectedFeatureCategory === cat.id
                         ? 'bg-indigo-600 text-white shadow-xs'
@@ -967,205 +1030,42 @@ export default function LandingPage({ initialSection }: LandingPageProps = {}) {
 
           {/* 6 Pastel Role Cards Grid */}
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-            
-            {/* Card 1: College Students */}
-            <div className="rounded-3xl p-6 border bg-[#f4f7ff] border-blue-100/90 shadow-xs hover:shadow-xl hover:-translate-y-1 transition-all duration-300 relative group overflow-hidden">
-              <div className="flex items-start justify-between gap-3">
-                <div className="space-y-3 flex-1 z-10">
-                  <div className="flex items-center justify-between">
-                    <div className="w-11 h-11 rounded-2xl bg-blue-100/80 text-blue-600 font-bold text-xl flex items-center justify-center shadow-2xs group-hover:scale-110 transition-transform">
-                      🎓
+            {USE_CASES.map((role) => (
+              <div
+                key={role.title}
+                className={`rounded-3xl p-6 border ${role.cardBg} shadow-xs hover:shadow-xl hover:-translate-y-1 transition-all duration-300 relative group overflow-hidden`}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="space-y-3 flex-1 z-10">
+                    <div className="flex items-center justify-between">
+                      <div className={`w-11 h-11 rounded-2xl ${role.iconBg} font-bold text-xl flex items-center justify-center shadow-2xs group-hover:scale-110 transition-transform`}>
+                        {role.icon}
+                      </div>
                     </div>
+                    <div>
+                      <h3 className={`text-lg font-bold text-slate-900 mb-0.5 ${role.hoverText} transition-colors`}>{role.title}</h3>
+                      <p className="text-xs font-medium text-slate-500">{role.tagline}</p>
+                    </div>
+                    <ul className="space-y-2 pt-1">
+                      {role.bullets.map((b, i) => (
+                        <li key={i} className="text-xs font-medium text-slate-700 flex items-center gap-2">
+                          <span className={`w-4 h-4 rounded-full ${role.checkBg} flex items-center justify-center shrink-0 text-[10px] font-bold`}>✓</span>
+                          <span className="leading-snug">{b}</span>
+                        </li>
+                      ))}
+                    </ul>
                   </div>
-                  <div>
-                    <h3 className="text-lg font-bold text-slate-900 mb-0.5 group-hover:text-blue-600 transition-colors">College Students</h3>
-                    <p className="text-xs font-medium text-slate-500">Study smarter. Perform better.</p>
-                  </div>
-                  <ul className="space-y-2 pt-1">
-                    {['Understand complex concepts', 'Prepare for exams', 'Summarize lecture notes', 'Get instant doubt resolution'].map((b, i) => (
-                      <li key={i} className="text-xs font-medium text-slate-700 flex items-center gap-2">
-                        <span className="w-4 h-4 rounded-full bg-blue-100 text-blue-600 flex items-center justify-center shrink-0 text-[10px] font-bold">✓</span>
-                        <span className="leading-snug">{b}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
 
-                <div className="w-32 sm:w-36 h-36 sm:h-40 relative shrink-0 flex items-end justify-center self-end">
-                  <img
-                    src="/images/role-students.jpg"
-                    alt="College Students Illustration"
-                    className="w-full h-full object-contain mix-blend-multiply group-hover:scale-105 transition-transform duration-300"
-                  />
+                  <div className="w-32 sm:w-36 h-36 sm:h-40 relative shrink-0 flex items-end justify-center self-end">
+                    <img
+                      src={role.img}
+                      alt={role.alt}
+                      className="w-full h-full object-contain mix-blend-multiply group-hover:scale-105 transition-transform duration-300"
+                    />
+                  </div>
                 </div>
               </div>
-            </div>
-
-            {/* Card 2: Educators */}
-            <div className="rounded-3xl p-6 border bg-[#faf7ff] border-purple-100/90 shadow-xs hover:shadow-xl hover:-translate-y-1 transition-all duration-300 relative group overflow-hidden">
-              <div className="flex items-start justify-between gap-3">
-                <div className="space-y-3 flex-1 z-10">
-                  <div className="flex items-center justify-between">
-                    <div className="w-11 h-11 rounded-2xl bg-purple-100/80 text-purple-600 font-bold text-xl flex items-center justify-center shadow-2xs group-hover:scale-110 transition-transform">
-                      👩‍🏫
-                    </div>
-                  </div>
-                  <div>
-                    <h3 className="text-lg font-bold text-slate-900 mb-0.5 group-hover:text-purple-600 transition-colors">Educators</h3>
-                    <p className="text-xs font-medium text-slate-500">Teach with the power of AI.</p>
-                  </div>
-                  <ul className="space-y-2 pt-1">
-                    {['Create study materials', 'Generate explanations', 'Find real-world examples', 'Support diverse learning styles'].map((b, i) => (
-                      <li key={i} className="text-xs font-medium text-slate-700 flex items-center gap-2">
-                        <span className="w-4 h-4 rounded-full bg-purple-100 text-purple-600 flex items-center justify-center shrink-0 text-[10px] font-bold">✓</span>
-                        <span className="leading-snug">{b}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-
-                <div className="w-32 sm:w-36 h-36 sm:h-40 relative shrink-0 flex items-end justify-center self-end">
-                  <img
-                    src="/images/role-educator.jpg"
-                    alt="Educators Illustration"
-                    className="w-full h-full object-contain mix-blend-multiply group-hover:scale-105 transition-transform duration-300"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* Card 3: Self Learners */}
-            <div className="rounded-3xl p-6 border bg-[#fff5f8] border-pink-100/90 shadow-xs hover:shadow-xl hover:-translate-y-1 transition-all duration-300 relative group overflow-hidden">
-              <div className="flex items-start justify-between gap-3">
-                <div className="space-y-3 flex-1 z-10">
-                  <div className="flex items-center justify-between">
-                    <div className="w-11 h-11 rounded-2xl bg-pink-100/80 text-pink-600 font-bold text-xl flex items-center justify-center shadow-2xs group-hover:scale-110 transition-transform">
-                      📖
-                    </div>
-                  </div>
-                  <div>
-                    <h3 className="text-lg font-bold text-slate-900 mb-0.5 group-hover:text-pink-600 transition-colors">Self Learners</h3>
-                    <p className="text-xs font-medium text-slate-500">Explore. Ask. Learn anything.</p>
-                  </div>
-                  <ul className="space-y-2 pt-1">
-                    {['Learn at your own pace', 'Dive deep into new topics', 'Get simplified explanations', 'Build your knowledge library'].map((b, i) => (
-                      <li key={i} className="text-xs font-medium text-slate-700 flex items-center gap-2">
-                        <span className="w-4 h-4 rounded-full bg-pink-100 text-pink-600 flex items-center justify-center shrink-0 text-[10px] font-bold">✓</span>
-                        <span className="leading-snug">{b}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-
-                <div className="w-32 sm:w-36 h-36 sm:h-40 relative shrink-0 flex items-end justify-center self-end">
-                  <img
-                    src="/images/role-self-learner.jpg"
-                    alt="Self Learners Illustration"
-                    className="w-full h-full object-contain mix-blend-multiply group-hover:scale-105 transition-transform duration-300"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* Card 4: Competitive Exam Aspirants */}
-            <div className="rounded-3xl p-6 border bg-[#f4fbf7] border-emerald-100/90 shadow-xs hover:shadow-xl hover:-translate-y-1 transition-all duration-300 relative group overflow-hidden">
-              <div className="flex items-start justify-between gap-3">
-                <div className="space-y-3 flex-1 z-10">
-                  <div className="flex items-center justify-between">
-                    <div className="w-11 h-11 rounded-2xl bg-emerald-100/80 text-emerald-600 font-bold text-xl flex items-center justify-center shadow-2xs group-hover:scale-110 transition-transform">
-                      📊
-                    </div>
-                  </div>
-                  <div>
-                    <h3 className="text-lg font-bold text-slate-900 mb-0.5 group-hover:text-emerald-600 transition-colors">Competitive Aspirants</h3>
-                    <p className="text-xs font-medium text-slate-500">Focus. Practice. Improve.</p>
-                  </div>
-                  <ul className="space-y-2 pt-1">
-                    {['Clarify difficult topics', 'Solve doubts with sources', 'Get topic-wise explanations', 'Strengthen weak areas'].map((b, i) => (
-                      <li key={i} className="text-xs font-medium text-slate-700 flex items-center gap-2">
-                        <span className="w-4 h-4 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center shrink-0 text-[10px] font-bold">✓</span>
-                        <span className="leading-snug">{b}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-
-                <div className="w-32 sm:w-36 h-36 sm:h-40 relative shrink-0 flex items-end justify-center self-end">
-                  <img
-                    src="/images/role-aspirant.jpg"
-                    alt="Competitive Aspirants Illustration"
-                    className="w-full h-full object-contain mix-blend-multiply group-hover:scale-105 transition-transform duration-300"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* Card 5: Professionals */}
-            <div className="rounded-3xl p-6 border bg-[#f0f7ff] border-sky-100/90 shadow-xs hover:shadow-xl hover:-translate-y-1 transition-all duration-300 relative group overflow-hidden">
-              <div className="flex items-start justify-between gap-3">
-                <div className="space-y-3 flex-1 z-10">
-                  <div className="flex items-center justify-between">
-                    <div className="w-11 h-11 rounded-2xl bg-sky-100/80 text-sky-600 font-bold text-xl flex items-center justify-center shadow-2xs group-hover:scale-110 transition-transform">
-                      💼
-                    </div>
-                  </div>
-                  <div>
-                    <h3 className="text-lg font-bold text-slate-900 mb-0.5 group-hover:text-sky-600 transition-colors">Professionals</h3>
-                    <p className="text-xs font-medium text-slate-500">Upskill. Stay ahead.</p>
-                  </div>
-                  <ul className="space-y-2 pt-1">
-                    {['Learn new tools & concepts', 'Understand tech docs', 'Get quick, reliable answers', 'Save time with summaries'].map((b, i) => (
-                      <li key={i} className="text-xs font-medium text-slate-700 flex items-center gap-2">
-                        <span className="w-4 h-4 rounded-full bg-sky-100 text-sky-600 flex items-center justify-center shrink-0 text-[10px] font-bold">✓</span>
-                        <span className="leading-snug">{b}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-
-                <div className="w-32 sm:w-36 h-36 sm:h-40 relative shrink-0 flex items-end justify-center self-end">
-                  <img
-                    src="/images/role-professional.jpg"
-                    alt="Professionals Illustration"
-                    className="w-full h-full object-contain mix-blend-multiply group-hover:scale-105 transition-transform duration-300"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* Card 6: Lifelong Learners */}
-            <div className="rounded-3xl p-6 border bg-[#fffbf0] border-amber-100/90 shadow-xs hover:shadow-xl hover:-translate-y-1 transition-all duration-300 relative group overflow-hidden">
-              <div className="flex items-start justify-between gap-3">
-                <div className="space-y-3 flex-1 z-10">
-                  <div className="flex items-center justify-between">
-                    <div className="w-11 h-11 rounded-2xl bg-amber-100/80 text-amber-600 font-bold text-xl flex items-center justify-center shadow-2xs group-hover:scale-110 transition-transform">
-                      💡
-                    </div>
-                  </div>
-                  <div>
-                    <h3 className="text-lg font-bold text-slate-900 mb-0.5 group-hover:text-amber-600 transition-colors">Lifelong Learners</h3>
-                    <p className="text-xs font-medium text-slate-500">Because learning never stops.</p>
-                  </div>
-                  <ul className="space-y-2 pt-1">
-                    {['Explore new interests', 'Learn anytime, anywhere', 'Get simple, clear explanations', 'Stay curious and keep growing'].map((b, i) => (
-                      <li key={i} className="text-xs font-medium text-slate-700 flex items-center gap-2">
-                        <span className="w-4 h-4 rounded-full bg-amber-100 text-amber-600 flex items-center justify-center shrink-0 text-[10px] font-bold">✓</span>
-                        <span className="leading-snug">{b}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-
-                <div className="w-32 sm:w-36 h-36 sm:h-40 relative shrink-0 flex items-end justify-center self-end">
-                  <img
-                    src="/images/role-lifelong.jpg"
-                    alt="Lifelong Learners Illustration"
-                    className="w-full h-full object-contain mix-blend-multiply group-hover:scale-105 transition-transform duration-300"
-                  />
-                </div>
-              </div>
-            </div>
-
+            ))}
           </div>
 
         </div>
@@ -1196,14 +1096,7 @@ export default function LandingPage({ initialSection }: LandingPageProps = {}) {
             
             {/* Left FAQ Accordion List */}
             <div className="lg:col-span-8 space-y-3.5">
-              {[
-                { q: 'What is EduAI?', a: 'EduAI is an AI-powered learning assistant that helps you understand your study materials. You can upload PDFs, notes, slides, or other documents and ask questions to get clear, accurate answers with source references.', icon: '📖', iconBg: 'bg-indigo-100 text-indigo-600' },
-                { q: 'What types of documents can I upload?', a: 'You can upload PDF files, Microsoft Word documents (.docx), PowerPoint presentations (.pptx), plain text files (.txt), and Markdown notes.', icon: '📄', iconBg: 'bg-blue-100 text-blue-600' },
-                { q: 'Is my data safe and private?', a: 'Yes, absolutely. Your uploaded documents and chat history are isolated strictly to your account. We never use your private study materials to train public AI models.', icon: '🛡️', iconBg: 'bg-indigo-100 text-indigo-600' },
-                { q: 'Can I create multiple chat spaces?', a: 'Yes! You can create dedicated chat spaces for different subjects, courses, or projects, each with its own uploaded documents and memory context.', icon: '💬', iconBg: 'bg-purple-100 text-purple-600' },
-                { q: 'Does EduAI remember my previous chats?', a: 'Yes, EduAI preserves full chat history within each dedicated chat space so you can return anytime and pick up right where you left off.', icon: '🕒', iconBg: 'bg-sky-100 text-sky-600' },
-                { q: 'Is EduAI free to use?', a: 'EduAI is completely free to get started with generous document processing and query quotas. Premium tiers are available for heavy research workloads.', icon: '🌟', iconBg: 'bg-pink-100 text-pink-600' }
-              ].map((faq, idx) => {
+              {FAQ_ITEMS.map((faq, idx) => {
                 const isOpen = openFaq === idx
                 return (
                   <div

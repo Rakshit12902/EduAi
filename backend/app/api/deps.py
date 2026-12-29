@@ -1,15 +1,44 @@
+import logging
 import uuid
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Union
 from fastapi import Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from app.db.session import AsyncSessionLocal
 from app.core.auth import verify_supabase_token
+from app.models.chat import Chat
 from app.models.user import UserProfile
+
+logger = logging.getLogger(__name__)
+
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
     async with AsyncSessionLocal() as session:
         yield session
+
+
+async def verify_chat_ownership(
+    db: AsyncSession,
+    chat_id: Union[str, uuid.UUID],
+    user_id: uuid.UUID,
+    detail: str = "Chat not found",
+) -> Chat:
+    """Validate chat_id format and return the Chat if owned by user_id, else raise HTTP 404."""
+    if isinstance(chat_id, uuid.UUID):
+        chat_uuid = chat_id
+    else:
+        try:
+            chat_uuid = uuid.UUID(str(chat_id))
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
+
+    result = await db.execute(
+        select(Chat).where(Chat.id == chat_uuid, Chat.user_id == user_id)
+    )
+    chat = result.scalars().first()
+    if not chat:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
+    return chat
 
 async def get_current_user(
     db: AsyncSession = Depends(get_db),
@@ -69,8 +98,7 @@ async def get_current_user(
             result = await db.execute(select(UserProfile).where(UserProfile.id == user_uuid))
             user = result.scalars().first()
             if not user:
-                import logging
-                logging.getLogger(__name__).error(f"Failed to auto-create user profile: {e}", exc_info=True)
+                logger.error("Failed to auto-create user profile: %s", e, exc_info=True)
                 raise HTTPException(status_code=500, detail="Failed to initialize user profile")
 
     return user

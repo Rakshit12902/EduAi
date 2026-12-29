@@ -1,7 +1,10 @@
+import logging
+from typing import Optional
+
 import boto3
 from botocore.exceptions import ClientError
+
 from app.core.config import settings
-import logging
 
 logger = logging.getLogger(__name__)
 
@@ -26,10 +29,10 @@ def upload_file_to_s3(file_obj, user_id: str, chat_id: str, document_id: str, fi
         )
         return s3_key
     except ClientError as e:
-        logger.error(f"Failed to upload to S3: {e}")
-        raise e
+        logger.error("Failed to upload to S3: %s", e)
+        raise
 
-def get_presigned_url(s3_key: str, expiration=3600) -> str:
+def get_presigned_url(s3_key: str, expiration: int = 3600) -> Optional[str]:
     """
     Generate a presigned URL to share an S3 object
     """
@@ -45,13 +48,13 @@ def get_presigned_url(s3_key: str, expiration=3600) -> str:
 
 def download_file_from_s3(s3_key: str, local_path: str):
     """
-    Downloads a file from S3 to local disk (used by Celery worker).
+    Downloads a file from S3 to local disk (used by the async document worker).
     """
     try:
         s3_client.download_file(settings.AWS_BUCKET_NAME, s3_key, local_path)
     except ClientError as e:
-        logger.error(f"Failed to download from S3: {e}")
-        raise e
+        logger.error("Failed to download from S3: %s", e)
+        raise
 
 def delete_s3_prefix(prefix: str):
     """
@@ -74,5 +77,5 @@ def delete_s3_prefix(prefix: str):
                 Delete={'Objects': objects_to_delete}
             )
     except ClientError as e:
-        logger.error(f"Failed to delete prefix from S3: {e}")
-        raise e
+        logger.error("Failed to delete prefix from S3: %s", e)
+        raise

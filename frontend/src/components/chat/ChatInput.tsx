@@ -2,8 +2,60 @@
 
 import { useState, useRef, useEffect } from 'react'
 import axios from 'axios'
-import { supabase } from '@/lib/supabase'
+import { apiUrl, extractApiErrorMessage, getAuthHeaders } from '@/lib/api'
 import ModelSelector from '@/components/chat/ModelSelector'
+
+const MAX_VIDEO_POLL_ATTEMPTS = 110
+const ALLOWED_YT_HOSTS = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be'])
+
+function isLikelyYouTubeUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw)
+    if (!['http:', 'https:'].includes(parsed.protocol)) return false
+    return ALLOWED_YT_HOSTS.has(parsed.hostname.toLowerCase().replace(/\.$/, ''))
+  } catch {
+    return false
+  }
+}
+
+const CHAT_SUGGESTIONS = [
+  {
+    label: 'Summarize this document',
+    prompt: 'Summarize the key points and core concepts from this document.',
+    icon: (
+      <svg className="w-3.5 h-3.5 text-blue-500" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
+        <path strokeLinecap="round" strokeLinejoin="round" d="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5a3.375 3.375 0 00-3.375-3.375H8.25m0 12.75h7.5m-7.5 3H12M10.5 2.25H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 00-9-9z" />
+      </svg>
+    ),
+  },
+  {
+    label: 'Explain key points',
+    prompt: 'Explain the most critical points and takeaways step-by-step.',
+    icon: (
+      <svg className="w-3.5 h-3.5 text-indigo-500" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
+        <path strokeLinecap="round" strokeLinejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25H12" />
+      </svg>
+    ),
+  },
+  {
+    label: 'Give me practice questions',
+    prompt: 'Generate 5 challenging practice questions based on this material.',
+    icon: (
+      <svg className="w-3.5 h-3.5 text-purple-500" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
+        <path strokeLinecap="round" strokeLinejoin="round" d="M9.879 7.519c1.171-1.025 3.071-1.025 4.242 0 1.172 1.025 1.172 2.687 0 3.712-.203.179-.43.326-.67.442-.745.361-1.45.999-1.45 1.827v.75M12 18h.008v.008H12V18z" />
+      </svg>
+    ),
+  },
+  {
+    label: 'Solve this problem',
+    prompt: 'Walk me through solving the numerical and theoretical problems from this topic.',
+    icon: (
+      <svg className="w-3.5 h-3.5 text-emerald-500" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
+        <path strokeLinecap="round" strokeLinejoin="round" d="M17.25 6.75L22.5 12l-5.25 5.25m-10.5 0L1.5 12l5.25-5.25m7.5-3l-4.5 16.5" />
+      </svg>
+    ),
+  },
+]
 
 interface ChatInputProps {
   chatId: string
@@ -84,8 +136,6 @@ export default function ChatInput({ chatId, onUploadSuccess, onSendMessage, disa
     }
   }, [isVideoOpen])
 
-  const MAX_VIDEO_POLL_ATTEMPTS = 110
-
   const pollVideoStatus = async (documentId: string, runId: number, attempt = 0) => {
     if (!isMountedRef.current || pollRunIdRef.current !== runId) return
     if (attempt >= MAX_VIDEO_POLL_ATTEMPTS) {
@@ -98,13 +148,10 @@ export default function ChatInput({ chatId, onUploadSuccess, onSendMessage, disa
       return
     }
     try {
-      const { data: { session } } = await supabase.auth.getSession()
-      if (!session || !isMountedRef.current || pollRunIdRef.current !== runId) return
+      const headers = await getAuthHeaders()
+      if (!headers || !isMountedRef.current || pollRunIdRef.current !== runId) return
 
-      const res = await axios.get(
-        `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/documents/${documentId}/status`,
-        { headers: { Authorization: `Bearer ${session.access_token}` } }
-      )
+      const res = await axios.get(apiUrl(`/api/v1/documents/${documentId}/status`), { headers })
       if (!isMountedRef.current || pollRunIdRef.current !== runId) return
 
       const status = res.data?.status
@@ -142,17 +189,6 @@ export default function ChatInput({ chatId, onUploadSuccess, onSendMessage, disa
     }
   }
 
-  const isLikelyYouTubeUrl = (raw: string) => {
-    try {
-      const parsed = new URL(raw)
-      if (!['http:', 'https:'].includes(parsed.protocol)) return false
-      const host = parsed.hostname.toLowerCase()
-      return ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be'].includes(host)
-    } catch {
-      return false
-    }
-  }
-
   const handleAddVideo = async () => {
     const trimmed = videoUrl.trim()
     if (!trimmed || isSubmittingVideo) return
@@ -171,17 +207,17 @@ export default function ChatInput({ chatId, onUploadSuccess, onSendMessage, disa
     }
 
     try {
-      const { data: { session } } = await supabase.auth.getSession()
-      if (!session) throw new Error('No active session')
+      const headers = await getAuthHeaders()
+      if (!headers) throw new Error('No active session')
 
       const res = await axios.post(
-        `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/chats/${chatId}/videos`,
+        apiUrl(`/api/v1/chats/${chatId}/videos`),
         {
           url: trimmed,
           include_visuals: includeVisuals,
           preferred_language: preferredLanguage || 'en',
         },
-        { headers: { Authorization: `Bearer ${session.access_token}` } }
+        { headers }
       )
 
       if (!isMountedRef.current || pollRunIdRef.current !== runId) return
@@ -199,10 +235,9 @@ export default function ChatInput({ chatId, onUploadSuccess, onSendMessage, disa
         })
         pollVideoStatus(docId, runId, 0)
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       if (!isMountedRef.current || pollRunIdRef.current !== runId) return
-      const detail = err?.response?.data?.detail
-      setVideoPopoverError(typeof detail === 'string' ? detail : 'Could not add YouTube video')
+      setVideoPopoverError(extractApiErrorMessage(err, 'Could not add YouTube video'))
     } finally {
       setIsSubmittingVideo(false)
     }
@@ -217,20 +252,17 @@ export default function ChatInput({ chatId, onUploadSuccess, onSendMessage, disa
     setUploadProgress(0)
 
     try {
-      const { data: { session } } = await supabase.auth.getSession()
-      if (!session) throw new Error('No active session')
+      const headers = await getAuthHeaders({ 'Content-Type': 'multipart/form-data' })
+      if (!headers) throw new Error('No active session')
 
       const formData = new FormData()
       formData.append('file', file)
 
       const res = await axios.post(
-        `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/chats/${chatId}/documents/`,
+        apiUrl(`/api/v1/chats/${chatId}/documents/`),
         formData,
         {
-          headers: {
-            'Content-Type': 'multipart/form-data',
-            Authorization: `Bearer ${session.access_token}`
-          },
+          headers,
           onUploadProgress: (progressEvent) => {
             if (progressEvent.total) {
               const percentCompleted = Math.round((progressEvent.loaded * 100) / progressEvent.total)
@@ -247,9 +279,9 @@ export default function ChatInput({ chatId, onUploadSuccess, onSendMessage, disa
         setIsUploading(false)
         setUploadProgress(0)
       }, 500)
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error(err)
-      setError(err.response?.data?.detail || 'Upload failed')
+      setError(extractApiErrorMessage(err, 'Upload failed'))
       setIsUploading(false)
     }
     
@@ -284,45 +316,6 @@ export default function ChatInput({ chatId, onUploadSuccess, onSendMessage, disa
     setUploadedFiles(prev => prev.filter((_, idx) => idx !== indexToRemove))
   }
 
-  const suggestions = [
-    {
-      label: 'Summarize this document',
-      prompt: 'Summarize the key points and core concepts from this document.',
-      icon: (
-        <svg className="w-3.5 h-3.5 text-blue-500" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
-          <path strokeLinecap="round" strokeLinejoin="round" d="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5a3.375 3.375 0 00-3.375-3.375H8.25m0 12.75h7.5m-7.5 3H12M10.5 2.25H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 00-9-9z" />
-        </svg>
-      )
-    },
-    {
-      label: 'Explain key points',
-      prompt: 'Explain the most critical points and takeaways step-by-step.',
-      icon: (
-        <svg className="w-3.5 h-3.5 text-indigo-500" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
-          <path strokeLinecap="round" strokeLinejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25H12" />
-        </svg>
-      )
-    },
-    {
-      label: 'Give me practice questions',
-      prompt: 'Generate 5 challenging practice questions based on this material.',
-      icon: (
-        <svg className="w-3.5 h-3.5 text-purple-500" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
-          <path strokeLinecap="round" strokeLinejoin="round" d="M9.879 7.519c1.171-1.025 3.071-1.025 4.242 0 1.172 1.025 1.172 2.687 0 3.712-.203.179-.43.326-.67.442-.745.361-1.45.999-1.45 1.827v.75M12 18h.008v.008H12V18z" />
-        </svg>
-      )
-    },
-    {
-      label: 'Solve this problem',
-      prompt: 'Walk me through solving the numerical and theoretical problems from this topic.',
-      icon: (
-        <svg className="w-3.5 h-3.5 text-emerald-500" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
-          <path strokeLinecap="round" strokeLinejoin="round" d="M17.25 6.75L22.5 12l-5.25 5.25m-10.5 0L1.5 12l5.25-5.25m7.5-3l-4.5 16.5" />
-        </svg>
-      )
-    }
-  ]
-
   return (
     <div className="w-full max-w-4xl mx-auto px-4 space-y-3 z-20 relative">
       
@@ -334,7 +327,7 @@ export default function ChatInput({ chatId, onUploadSuccess, onSendMessage, disa
         </div>
         
         <div className="flex items-center gap-2 overflow-x-auto pb-1 hide-scrollbar">
-          {suggestions.map((sug, idx) => (
+          {CHAT_SUGGESTIONS.map((sug, idx) => (
             <button
               key={idx}
               type="button"

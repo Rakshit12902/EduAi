@@ -1,6 +1,7 @@
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from fastapi.responses import JSONResponse
@@ -10,10 +11,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
-from app.api.deps import get_current_user, get_db
+from app.api.deps import get_current_user, get_db, verify_chat_ownership
 from app.core.config import settings
 from app.core.rate_limit import enforce_rate_limit
-from app.models.chat import Chat
 from app.models.document import Document, ProcessingJob
 from app.models.enums import DocumentStatus, JobStatus
 from app.services.video_worker import process_video_async
@@ -33,6 +33,44 @@ class VideoIngestRequest(BaseModel):
     preferred_language: str = Field(default="en", max_length=16)
 
 
+async def _enforce_video_quota(
+    db: AsyncSession,
+    user_id: uuid.UUID,
+    bucket: str,
+    limit: int,
+    detail: str,
+    *,
+    extraction_method: Optional[str] = None,
+) -> None:
+    """Enforce per-user hourly video quota via Redis with DB count fallback when Redis is unavailable."""
+    rl_result = await enforce_rate_limit(
+        user_id=user_id,
+        bucket=bucket,
+        limit=limit,
+        window_seconds=3600,
+        detail=detail,
+    )
+    if rl_result.backend == "redis":
+        return
+
+    one_hour_ago = datetime.now(timezone.utc) - timedelta(hours=1)
+    conditions = [
+        Document.user_id == user_id,
+        Document.source_type == "youtube",
+        Document.created_at >= one_hour_ago,
+    ]
+    if extraction_method is not None:
+        conditions.append(Document.extraction_method == extraction_method)
+
+    count_res = await db.execute(select(func.count(Document.id)).where(*conditions))
+    if int(count_res.scalar() or 0) >= limit:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=detail,
+            headers={"Retry-After": "3600"},
+        )
+
+
 @router.post("/chats/{chat_id}/videos", status_code=status.HTTP_201_CREATED)
 @router.post("/chats/{chat_id}/videos/", status_code=status.HTTP_201_CREATED, include_in_schema=False)
 async def ingest_video(
@@ -46,11 +84,7 @@ async def ingest_video(
     user_id = current_user.id
 
     # 1. Validate chat ownership
-    chat_res = await db.execute(
-        select(Chat).where(Chat.id == chat_id, Chat.user_id == user_id)
-    )
-    if not chat_res.scalar_one_or_none():
-        raise HTTPException(status_code=404, detail="Chat not found or access denied")
+    await verify_chat_ownership(db, chat_id, user_id, detail="Chat not found or access denied")
 
     # 2. Strict URL + SSRF allowlist validation
     try:
@@ -86,55 +120,24 @@ async def ingest_video(
     # Check video_ingest (10/hr) BEFORE video_visual (3/hr) so users already over the total cap
     # do not burn a visual-analysis slot.
     max_per_hour = int(getattr(settings, "MAX_VIDEOS_PER_HOUR_PER_USER", 10))
-    rl_result = await enforce_rate_limit(
-        user_id=user_id,
+    await _enforce_video_quota(
+        db,
+        user_id,
         bucket="video_ingest",
         limit=max_per_hour,
-        window_seconds=3600,
         detail=f"Rate limit reached ({max_per_hour} videos per hour). Please try again later.",
     )
-    if rl_result.backend != "redis":
-        one_hour_ago = datetime.now(timezone.utc) - timedelta(hours=1)
-        count_res = await db.execute(
-            select(func.count(Document.id)).where(
-                Document.user_id == user_id,
-                Document.source_type == "youtube",
-                Document.created_at >= one_hour_ago,
-            )
-        )
-        recent_count = int(count_res.scalar() or 0)
-        if recent_count >= max_per_hour:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"Rate limit reached ({max_per_hour} videos per hour). Please try again later.",
-                headers={"Retry-After": "3600"},
-            )
 
     if body.include_visuals:
         max_visual = int(getattr(settings, "MAX_VISUAL_VIDEOS_PER_HOUR_PER_USER", 3))
-        vis_rl = await enforce_rate_limit(
-            user_id=user_id,
+        await _enforce_video_quota(
+            db,
+            user_id,
             bucket="video_visual",
             limit=max_visual,
-            window_seconds=3600,
             detail=f"Visual video analysis limit reached ({max_visual} per hour). Please try again later.",
+            extraction_method="gemini_video",
         )
-        if vis_rl.backend != "redis":
-            one_hour_ago = datetime.now(timezone.utc) - timedelta(hours=1)
-            vis_count_res = await db.execute(
-                select(func.count(Document.id)).where(
-                    Document.user_id == user_id,
-                    Document.source_type == "youtube",
-                    Document.extraction_method == "gemini_video",
-                    Document.created_at >= one_hour_ago,
-                )
-            )
-            if int(vis_count_res.scalar() or 0) >= max_visual:
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail=f"Visual video analysis limit reached ({max_visual} per hour). Please try again later.",
-                    headers={"Retry-After": "3600"},
-                )
 
     # 5. Create Document + ProcessingJob rows (race-safe via partial unique index)
     document_uuid = uuid.uuid4()

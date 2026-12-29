@@ -79,7 +79,6 @@ export default function ModelSelector({
   selectedModel,
   onSelectModel,
   dropDirection = 'up',
-  compact = false
 }: ModelSelectorProps) {
   const [isOpen, setIsOpen] = useState(false)
   const [infoTooltip, setInfoTooltip] = useState<string | null>(null)
@@ -139,9 +138,7 @@ export default function ModelSelector({
         {/* Chevron Icon (flips based on dropDirection and isOpen) */}
         <svg
           className={`w-3 sm:w-3.5 h-3 sm:h-3.5 text-slate-400 dark:text-slate-400 transition-transform duration-200 shrink-0 ${
-            dropDirection === 'up'
-              ? (isOpen ? 'rotate-180' : '')
-              : (isOpen ? 'rotate-180' : '')
+            isOpen ? 'rotate-180' : ''
           }`}
           fill="none"
           stroke="currentColor"

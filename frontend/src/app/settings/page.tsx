@@ -1,18 +1,26 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import axios from 'axios'
+import { apiUrl, getAuthHeaders } from '@/lib/api'
 import { supabase } from '@/lib/supabase'
-import { useTheme, AccentColor } from '@/components/theme/ThemeProvider'
+import { ACCENT_PALETTES, useTheme, AccentColor, Theme } from '@/components/theme/ThemeProvider'
 import { Sidebar } from '@/components/layout/Sidebar'
 import { UserMenu } from '@/components/layout/UserMenu'
 import ModelSelector from '@/components/chat/ModelSelector'
 import { useSidebar } from '@/components/layout/SidebarContext'
 
-type Theme = 'light' | 'dark' | 'system'
+const LEGACY_MODEL_MAP: Record<string, string> = {
+  'llama-3.3-70b-versatile': 'openai/gpt-oss-120b',
+  'llama-3.1-8b-instant': 'openai/gpt-oss-20b',
+  'deepseek-r1-distill-llama-70b': 'qwen/qwen3.8-27b',
+  'qwen/qwen3.6-27b': 'qwen/qwen3.8-27b',
+  'gemma2-9b-it': 'openai/gpt-oss-20b',
+  'gemma-2-9b-it': 'openai/gpt-oss-20b',
+}
 
 type UserSettings = {
   theme: Theme
@@ -27,8 +35,9 @@ type UserSettings = {
 export default function SettingsPage() {
   const router = useRouter()
   const { toggleMobile } = useSidebar()
-  const { theme, setTheme, accentColor, setAccentColor, resolvedTheme, activePalette } = useTheme()
+  const { theme, setTheme, accentColor, setAccentColor, hydrateAccentColor, resolvedTheme, activePalette } = useTheme()
   const queryClient = useQueryClient()
+  const lastHydratedSettingsRef = useRef<unknown>(null)
   const [selectedTheme, setSelectedTheme] = useState<Theme>(theme)
   const [fullName, setFullName] = useState('Rakshit Katiyar')
   const [llmModel, setLlmModel] = useState('openai/gpt-oss-120b')
@@ -59,49 +68,38 @@ export default function SettingsPage() {
   const { data: settingsData } = useQuery({
     queryKey: ['user_settings'],
     queryFn: async () => {
-      const { data: { session } } = await supabase.auth.getSession()
-      if (!session) return null
+      const headers = await getAuthHeaders()
+      if (!headers) return null
 
-      const res = await axios.get(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/settings/`, {
-        headers: { Authorization: `Bearer ${session.access_token}` }
-      })
+      const res = await axios.get(apiUrl('/api/v1/settings/'), { headers })
       return res.data
     }
   })
 
   useEffect(() => {
-    if (settingsData) {
-      if (settingsData.theme) {
-        setSelectedTheme(settingsData.theme)
-      }
-      if (settingsData.accent_color) {
-        setAccentColor(settingsData.accent_color)
-      }
-      if (settingsData.full_name) setFullName(settingsData.full_name)
-      if (settingsData.llm_model) {
-        const legacyMap: Record<string, string> = {
-          'llama-3.3-70b-versatile': 'openai/gpt-oss-120b',
-          'llama-3.1-8b-instant': 'openai/gpt-oss-20b',
-          'deepseek-r1-distill-llama-70b': 'qwen/qwen3.6-27b',
-          'gemma2-9b-it': 'openai/gpt-oss-20b',
-          'gemma-2-9b-it': 'openai/gpt-oss-20b',
-        }
-        setLlmModel(legacyMap[settingsData.llm_model] || settingsData.llm_model)
-      }
-      if (settingsData.temperature !== undefined) setTemperature(Number(settingsData.temperature))
-      if (settingsData.language) setLanguage(settingsData.language)
+    if (!settingsData || settingsData === lastHydratedSettingsRef.current) return
+    lastHydratedSettingsRef.current = settingsData
+    if (settingsData.theme) {
+      setSelectedTheme(settingsData.theme)
     }
-  }, [settingsData])
+    if (settingsData.accent_color) {
+      hydrateAccentColor(settingsData.accent_color)
+    }
+    if (settingsData.full_name) setFullName(settingsData.full_name)
+    if (settingsData.llm_model) {
+      setLlmModel(LEGACY_MODEL_MAP[settingsData.llm_model] || settingsData.llm_model)
+    }
+    if (settingsData.temperature !== undefined) setTemperature(Number(settingsData.temperature))
+    if (settingsData.language) setLanguage(settingsData.language)
+  }, [settingsData, hydrateAccentColor])
 
   // Mutation to save settings
   const saveMutation = useMutation({
     mutationFn: async (updatedFields: Partial<UserSettings>) => {
-      const { data: { session } } = await supabase.auth.getSession()
-      if (!session) throw new Error('No session')
+      const headers = await getAuthHeaders()
+      if (!headers) throw new Error('No session')
 
-      const res = await axios.patch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/settings/`, updatedFields, {
-        headers: { Authorization: `Bearer ${session.access_token}` }
-      })
+      const res = await axios.patch(apiUrl('/api/v1/settings/'), updatedFields, { headers })
       return res.data
     },
     onSuccess: () => {
@@ -142,11 +140,10 @@ export default function SettingsPage() {
       accent_color: accentColor,
       llm_model: llmModel,
       temperature,
-      language: language as any
+      language,
     })
   }
 
-  const userInitial = (fullName || 'R').charAt(0).toUpperCase()
   const firstName = fullName ? fullName.split(' ')[0] : 'Rakshit'
 
   return (
@@ -442,41 +439,39 @@ export default function SettingsPage() {
             <div className="pt-2">
               <h3 className="text-xs font-bold text-slate-700 dark:text-slate-300 mb-3">Accent Color</h3>
               <div className="flex items-center gap-5">
-                {[
-                  { id: 'emerald', hex: '#10b981', name: 'Emerald' },
-                  { id: 'teal', hex: '#14b8a6', name: 'Teal' },
-                  { id: 'sky', hex: '#0ea5e9', name: 'Sky' },
-                  { id: 'violet', hex: '#8b5cf6', name: 'Violet' }
-                ].map((color) => (
+                {(Object.keys(ACCENT_PALETTES) as AccentColor[]).map((id) => {
+                  const palette = ACCENT_PALETTES[id]
+                  return (
                   <button
-                    key={color.id}
+                    key={id}
                     type="button"
-                    onClick={() => handleAccentColorChange(color.id as AccentColor)}
+                    onClick={() => handleAccentColorChange(id)}
                     className="flex flex-col items-center gap-1.5 cursor-pointer group"
                   >
                     <div 
                       className={`w-9 h-9 rounded-full flex items-center justify-center transition-all ${
-                        accentColor === color.id 
+                        accentColor === id 
                           ? 'ring-2 ring-offset-2 ring-offset-white dark:ring-offset-slate-900 ring-slate-400 dark:ring-slate-300 scale-105 shadow-xs' 
                           : 'hover:scale-105'
                       }`}
-                      style={{ backgroundColor: color.hex }}
+                      style={{ backgroundColor: palette.primary }}
                     >
-                      {accentColor === color.id && (
+                      {accentColor === id && (
                         <svg className="w-4 h-4 text-white" fill="none" stroke="currentColor" strokeWidth="3" viewBox="0 0 24 24">
                           <path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" />
                         </svg>
                       )}
                     </div>
                     <span className={`text-[11px] font-medium transition-colors ${
-                      accentColor === color.id
+                      accentColor === id
                         ? 'text-slate-900 dark:text-slate-100 font-bold'
                         : 'text-slate-500 dark:text-slate-400 group-hover:text-slate-800 dark:group-hover:text-slate-200'
                     }`}>
-                      {color.name}
+                      {palette.name}
                     </span>
                   </button>
-                ))}
+                  )
+                })}
               </div>
             </div>
 

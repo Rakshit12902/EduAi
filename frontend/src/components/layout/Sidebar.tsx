@@ -5,7 +5,8 @@ import Link from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import axios from 'axios'
-import { supabase } from '@/lib/supabase'
+import { apiUrl, getAuthHeaders } from '@/lib/api'
+import { formatRelativeTime } from '@/lib/format'
 import { useTheme } from '@/components/theme/ThemeProvider'
 import { useSidebar } from '@/components/layout/SidebarContext'
 
@@ -26,13 +27,10 @@ export function Sidebar() {
 
   const createChatMutation = useMutation({
     mutationFn: async () => {
-      const { data: { session } } = await supabase.auth.getSession()
-      if (!session) throw new Error('No session')
-      
-      const res = await axios.post(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/chats/`, 
-        { title: 'New Chat' },
-        { headers: { Authorization: `Bearer ${session.access_token}` } }
-      )
+      const headers = await getAuthHeaders()
+      if (!headers) throw new Error('No session')
+
+      const res = await axios.post(apiUrl('/api/v1/chats/'), { title: 'New Chat' }, { headers })
       return res.data
     },
     onSuccess: (data) => {
@@ -49,27 +47,23 @@ export function Sidebar() {
     createChatMutation.mutate()
   }
 
-  const { data: chats, isLoading, refetch } = useQuery({
+  const { data: chats, isLoading } = useQuery({
     queryKey: ['chats'],
     queryFn: async () => {
-      const { data: { session } } = await supabase.auth.getSession()
-      if (!session) throw new Error('No session')
-      
-      const res = await axios.get(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/chats/`, {
-        headers: { Authorization: `Bearer ${session.access_token}` }
-      })
+      const headers = await getAuthHeaders()
+      if (!headers) throw new Error('No session')
+
+      const res = await axios.get(apiUrl('/api/v1/chats/'), { headers })
       return res.data as Chat[]
     }
   })
 
   const deleteMutation = useMutation({
     mutationFn: async (chatId: string) => {
-      const { data: { session } } = await supabase.auth.getSession()
-      if (!session) throw new Error('No session')
+      const headers = await getAuthHeaders()
+      if (!headers) throw new Error('No session')
 
-      await axios.delete(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/chats/${chatId}`, {
-        headers: { Authorization: `Bearer ${session.access_token}` }
-      })
+      await axios.delete(apiUrl(`/api/v1/chats/${chatId}`), { headers })
       return chatId
     },
     onSuccess: (deletedChatId) => {
@@ -92,10 +86,6 @@ export function Sidebar() {
       setDeletingChatId(chatId)
       deleteMutation.mutate(chatId)
     }
-  }
-
-  const handleLogout = async () => {
-    await supabase.auth.signOut()
   }
 
   const renderSidebarBody = (isMobile: boolean = false) => {
@@ -311,23 +301,7 @@ export function Sidebar() {
                 const isActive = pathname === `/dashboard/chat/${chat.id}`
                 const isDeleting = deletingChatId === chat.id
                 
-                // Format relative time
-                let relativeTime = 'Just now'
-                const timestamp = chat.last_message_at || chat.created_at
-                if (timestamp) {
-                  const diffMs = Date.now() - new Date(timestamp).getTime()
-                  const diffMins = Math.floor(diffMs / 60000)
-                  if (diffMins < 5) relativeTime = 'Just now'
-                  else if (diffMins < 60) relativeTime = `${diffMins} mins ago`
-                  else {
-                    const diffHours = Math.floor(diffMins / 60)
-                    if (diffHours < 24) relativeTime = `${diffHours} ${diffHours === 1 ? 'hour' : 'hours'} ago`
-                    else {
-                      const diffDays = Math.floor(diffHours / 24)
-                      relativeTime = `${diffDays} ${diffDays === 1 ? 'day' : 'days'} ago`
-                    }
-                  }
-                }
+                const relativeTime = formatRelativeTime(chat.last_message_at || chat.created_at)
 
                 return (
                   <div key={chat.id} className="group relative flex items-center justify-center">

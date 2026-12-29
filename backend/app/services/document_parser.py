@@ -13,6 +13,7 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from PIL import Image
 
 from app.core.config import settings
+from app.core.gemini_client import get_gemini_client, is_transient_gemini_error
 
 logger = logging.getLogger(__name__)
 
@@ -36,21 +37,15 @@ HARD_CAP_PDF_PAGES = 500
 CHUNK_SIZE = 1000
 CHUNK_OVERLAP = 120
 
-_gemini_client_cache: Optional[object] = None
-_gemini_client_key: Optional[str] = None
+VISION_RETRY_DELAYS = (1.0, 2.5)
+_is_transient_vision_error = is_transient_gemini_error
 
 
 def _get_gemini_client():
-    global _gemini_client_cache, _gemini_client_key
-    gemini_key = getattr(settings, "GEMINI_API_KEY", "")
-    if not gemini_key:
-        return None
-    if _gemini_client_cache is None or _gemini_client_key != gemini_key:
-        from google import genai
-
-        _gemini_client_cache = genai.Client(api_key=gemini_key)
-        _gemini_client_key = gemini_key
-    return _gemini_client_cache
+    return get_gemini_client(
+        api_key=getattr(settings, "GEMINI_API_KEY", ""),
+        required=False,
+    )
 
 
 def _get_max_pdf_pages() -> int:
@@ -59,26 +54,6 @@ def _get_max_pdf_pages() -> int:
         return min(HARD_CAP_PDF_PAGES, max(1, int(raw)))
     except (TypeError, ValueError):
         return DEFAULT_MAX_PDF_PAGES
-
-
-VISION_RETRY_DELAYS = (1.0, 2.5)
-
-
-def _is_transient_vision_error(exc: Exception) -> bool:
-    msg = str(exc).lower()
-    return any(
-        tok in msg
-        for tok in (
-            "503",
-            "unavailable",
-            "429",
-            "resource_exhausted",
-            "temporarily unavailable",
-            "high demand",
-            "timeout",
-            "timed out",
-        )
-    )
 
 
 def describe_image_multimodal(image_bytes: bytes) -> str:
@@ -182,6 +157,127 @@ def _safe_pixmap_matrix(page) -> Optional[fitz.Matrix]:
     return fitz.Matrix(scale, scale)
 
 
+def _ocr_low_text_page(
+    page,
+    page_number: int,
+    page_text_len: int,
+    seen_image_hashes: set[str],
+    vision_calls: int,
+    has_vision_key: bool,
+) -> Tuple[Optional[str], int]:
+    """Run full-page pixmap OCR when selectable text is below MIN_SELECTABLE_TEXT_CHARS."""
+    if not has_vision_key:
+        logger.debug(
+            "Skipping full-page OCR on page %d: GEMINI_API_KEY not configured",
+            page_number,
+        )
+        return None, vision_calls
+    if vision_calls >= MAX_VISION_CALLS_PER_DOC:
+        logger.info(
+            "Skipping full-page OCR on page %d: MAX_VISION_CALLS_PER_DOC=%d reached",
+            page_number,
+            MAX_VISION_CALLS_PER_DOC,
+        )
+        return None, vision_calls
+    try:
+        matrix = _safe_pixmap_matrix(page)
+        if matrix is None:
+            return None, vision_calls
+        pix = page.get_pixmap(matrix=matrix)
+        image_bytes = pix.tobytes("png")
+        if len(image_bytes) > MAX_IMAGE_BYTES:
+            return None, vision_calls
+        img_hash = hashlib.sha256(image_bytes).hexdigest()
+        if img_hash in seen_image_hashes:
+            return None, vision_calls
+        seen_image_hashes.add(img_hash)
+        vision_calls += 1
+        logger.info(
+            "Page %d has little selectable text (%d chars). Vision OCR call %d/%d...",
+            page_number,
+            page_text_len,
+            vision_calls,
+            MAX_VISION_CALLS_PER_DOC,
+        )
+        visual_desc = describe_image_multimodal(image_bytes)
+        return (visual_desc.strip() if visual_desc else None), vision_calls
+    except Exception as pix_err:
+        logger.error("Error rendering page %d pixmap: %s", page_number, pix_err)
+        return None, vision_calls
+
+
+def _ocr_embedded_images(
+    doc,
+    page,
+    page_number: int,
+    seen_xrefs: set[int],
+    seen_image_hashes: set[str],
+    vision_calls: int,
+    extraction_attempts: int,
+    total_extracted_bytes: int,
+) -> Tuple[List[str], int, int, int]:
+    """Extract and OCR large unique embedded images on a text-rich PDF page."""
+    descriptions: List[str] = []
+    image_list = page.get_images(full=True)
+    for img_index, img in enumerate(image_list):
+        if (
+            vision_calls >= MAX_VISION_CALLS_PER_DOC
+            or extraction_attempts >= MAX_IMAGE_EXTRACTIONS_PER_DOC
+            or total_extracted_bytes >= MAX_TOTAL_EXTRACTED_IMG_BYTES
+        ):
+            break
+
+        xref = int(img[0])
+        if xref in seen_xrefs:
+            continue
+        seen_xrefs.add(xref)
+        extraction_attempts += 1
+
+        try:
+            base_image = doc.extract_image(xref)
+            if not base_image or not base_image.get("image"):
+                continue
+            image_bytes = base_image["image"]
+            total_extracted_bytes += len(image_bytes)
+            if len(image_bytes) > MAX_IMAGE_BYTES:
+                continue
+
+            width, height = _get_image_dimensions(base_image, image_bytes)
+            if (
+                width < MIN_EMBEDDED_IMG_WIDTH
+                or height < MIN_EMBEDDED_IMG_HEIGHT
+                or (width * height) > Image.MAX_IMAGE_PIXELS
+            ):
+                continue
+
+            img_hash = hashlib.sha256(image_bytes).hexdigest()
+            if img_hash in seen_image_hashes:
+                continue
+            seen_image_hashes.add(img_hash)
+
+            vision_calls += 1
+            logger.info(
+                "Page %d embedded image %d (%dx%d). Vision call %d/%d...",
+                page_number,
+                img_index,
+                width,
+                height,
+                vision_calls,
+                MAX_VISION_CALLS_PER_DOC,
+            )
+            visual_desc = describe_image_multimodal(image_bytes)
+            if visual_desc:
+                descriptions.append(f"[Diagram: {visual_desc.strip()}]")
+        except Exception as img_err:
+            logger.warning(
+                "Error processing image %d on page %d: %s",
+                img_index,
+                page_number,
+                img_err,
+            )
+    return descriptions, vision_calls, extraction_attempts, total_extracted_bytes
+
+
 def extract_pdf_units_and_count(
     file_path: str,
 ) -> Tuple[List[Dict[str, Optional[object]]], int]:
@@ -230,98 +326,30 @@ def extract_pdf_units_and_count(
                 parts.append(page_text)
 
             if len(page_text) < MIN_SELECTABLE_TEXT_CHARS:
-                if not has_vision_key:
-                    logger.debug(
-                        "Skipping full-page OCR on page %d: GEMINI_API_KEY not configured",
-                        page_number,
-                    )
-                elif vision_calls >= MAX_VISION_CALLS_PER_DOC:
-                    logger.info(
-                        "Skipping full-page OCR on page %d: MAX_VISION_CALLS_PER_DOC=%d reached",
-                        page_number,
-                        MAX_VISION_CALLS_PER_DOC,
-                    )
-                else:
-                    try:
-                        matrix = _safe_pixmap_matrix(page)
-                        if matrix is not None:
-                            pix = page.get_pixmap(matrix=matrix)
-                            image_bytes = pix.tobytes("png")
-                            if len(image_bytes) <= MAX_IMAGE_BYTES:
-                                img_hash = hashlib.sha256(image_bytes).hexdigest()
-                                if img_hash not in seen_image_hashes:
-                                    seen_image_hashes.add(img_hash)
-                                    vision_calls += 1
-                                    logger.info(
-                                        "Page %d has little selectable text (%d chars). Vision OCR call %d/%d...",
-                                        page_number,
-                                        len(page_text),
-                                        vision_calls,
-                                        MAX_VISION_CALLS_PER_DOC,
-                                    )
-                                    visual_desc = describe_image_multimodal(image_bytes)
-                                    if visual_desc:
-                                        parts.append(visual_desc.strip())
-                    except Exception as pix_err:
-                        logger.error("Error rendering page %d pixmap: %s", page_number, pix_err)
+                ocr_text, vision_calls = _ocr_low_text_page(
+                    page,
+                    page_number,
+                    len(page_text),
+                    seen_image_hashes,
+                    vision_calls,
+                    has_vision_key,
+                )
+                if ocr_text:
+                    parts.append(ocr_text)
             elif has_vision_key and vision_calls < MAX_VISION_CALLS_PER_DOC:
-                image_list = page.get_images(full=True)
-                for img_index, img in enumerate(image_list):
-                    if (
-                        vision_calls >= MAX_VISION_CALLS_PER_DOC
-                        or extraction_attempts >= MAX_IMAGE_EXTRACTIONS_PER_DOC
-                        or total_extracted_bytes >= MAX_TOTAL_EXTRACTED_IMG_BYTES
-                    ):
-                        break
-
-                    xref = int(img[0])
-                    if xref in seen_xrefs:
-                        continue
-                    seen_xrefs.add(xref)
-                    extraction_attempts += 1
-
-                    try:
-                        base_image = doc.extract_image(xref)
-                        if not base_image or not base_image.get("image"):
-                            continue
-                        image_bytes = base_image["image"]
-                        total_extracted_bytes += len(image_bytes)
-                        if len(image_bytes) > MAX_IMAGE_BYTES:
-                            continue
-
-                        width, height = _get_image_dimensions(base_image, image_bytes)
-                        if (
-                            width < MIN_EMBEDDED_IMG_WIDTH
-                            or height < MIN_EMBEDDED_IMG_HEIGHT
-                            or (width * height) > Image.MAX_IMAGE_PIXELS
-                        ):
-                            continue
-
-                        img_hash = hashlib.sha256(image_bytes).hexdigest()
-                        if img_hash in seen_image_hashes:
-                            continue
-                        seen_image_hashes.add(img_hash)
-
-                        vision_calls += 1
-                        logger.info(
-                            "Page %d embedded image %d (%dx%d). Vision call %d/%d...",
-                            page_number,
-                            img_index,
-                            width,
-                            height,
-                            vision_calls,
-                            MAX_VISION_CALLS_PER_DOC,
-                        )
-                        visual_desc = describe_image_multimodal(image_bytes)
-                        if visual_desc:
-                            parts.append(f"[Diagram: {visual_desc.strip()}]")
-                    except Exception as img_err:
-                        logger.warning(
-                            "Error processing image %d on page %d: %s",
-                            img_index,
-                            page_number,
-                            img_err,
-                        )
+                img_descs, vision_calls, extraction_attempts, total_extracted_bytes = (
+                    _ocr_embedded_images(
+                        doc,
+                        page,
+                        page_number,
+                        seen_xrefs,
+                        seen_image_hashes,
+                        vision_calls,
+                        extraction_attempts,
+                        total_extracted_bytes,
+                    )
+                )
+                parts.extend(img_descs)
 
             unit_text = "\n\n".join(p for p in parts if p and p.strip()).strip()
             if unit_text:

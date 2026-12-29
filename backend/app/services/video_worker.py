@@ -11,8 +11,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 import requests
-from qdrant_client.http.models import PointStruct
 from requests.adapters import HTTPAdapter
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from youtube_transcript_api import YouTubeTranscriptApi
 from youtube_transcript_api._errors import (
@@ -29,16 +29,21 @@ from youtube_transcript_api._errors import (
 from youtube_transcript_api.proxies import GenericProxyConfig
 
 from app.core.config import settings
-from app.core.qdrant import COLLECTION_NAME, qdrant_client
-from app.core.rag import LANG_MAP, _get_gemini_client
+from app.core.gemini_client import get_gemini_client, is_transient_gemini_error
+from app.core.qdrant import qdrant_client
+from app.core.rag import LANG_MAP
+from app.core.rate_limit import check_rate_limit
+from app.core.text_utils import scrub_credentials as _scrub_credentials
 from app.db.session import AsyncSessionLocal
 from app.models.document import Document, DocumentChunk, ProcessingJob
 from app.models.enums import DocumentStatus, JobStatus
-from app.services.document_worker import (
+from app.services.indexing_utils import (
     BATCH_SIZE,
-    _cleanup_partial_qdrant_points,
+    cleanup_partial_qdrant_points as _cleanup_partial_qdrant_points,
     get_gemini_embeddings_batch_async,
+    mark_processing_failed,
     update_job_status,
+    upsert_chunks_batched,
 )
 from app.services.youtube_utils import (
     canonical_youtube_url,
@@ -60,13 +65,15 @@ WINDOW_NON_ASCII_TARGET_CHARS = 450
 WINDOW_NON_ASCII_HARD_MAX_CHARS = 600
 WINDOW_OVERLAP_SNIPPETS = 2
 FETCH_TIMEOUT_SECONDS = 15.0
+SUPADATA_TRANSCRIPT_URL = "https://api.supadata.ai/v1/transcript"
+MAX_SUPADATA_BYTES = 5_000_000
 GEMINI_VIDEO_MODELS = ("gemini-3.6-flash", "gemini-3.8-flash", "gemini-2.5-flash")
 GEMINI_VIDEO_RETRY_DELAY_SECONDS = 1.5
 GEMINI_VIDEO_TIMEOUT_SECONDS = 180.0
 GENERIC_VIDEO_ERROR = "Video processing failed. Please try again later."
 
-_CREDENTIAL_URL_RE = re.compile(r"://[^\s/@]+@")
 _HTTP_429_RE = re.compile(r"\b429\b")
+_MODEL_404_RE = re.compile(r"\b404\b")
 # Accept "[01:23] ...", "**[01:23] ...**", "1. [01:23] ...", "[01:23 - 02:10] ...", "01:23 ..."
 _TIMESTAMP_LINE_RE = re.compile(
     r"^\s*(?:[-*]\s*|\d+[.)]\s*)?(?:\*{1,2})?\[?(\d{1,2}):(\d{2})(?::(\d{2}))?"
@@ -80,9 +87,29 @@ _HTML_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 
+_ALLOWLISTED_ERROR_PREFIXES = (
+    "This video is unavailable",
+    "Captions are disabled for this video.",
+    "No captions were found for this video.",
+    "Age-restricted videos are not supported.",
+    "Live streams are not supported.",
+    "Video exceeds maximum allowed duration",
+    "Could not verify video duration for visual analysis",
+    "Visual analysis is unavailable on this server.",
+    "Visual analysis timed out",
+    "AI video service is temporarily busy.",
+    "Too many AI video requests. Please try again later.",
+    "YouTube temporarily blocked transcript access",
+    "No usable transcript text could be extracted",
+    "No usable visual content could be extracted",
+    "Transcript exceeds maximum supported",
+)
+
+_is_transient_gemini_error = is_transient_gemini_error
+
 
 class _NoCaptionsError(ValueError):
-    """Raised ONLY when Tier 1 (and Tier 2 proxy if configured) confirm zero captions."""
+    """Raised ONLY when Tier 0/1 (and Tier 2 proxy if configured) confirm zero captions."""
 
 
 class _TranscriptBlockedError(RuntimeError):
@@ -103,26 +130,11 @@ class _TimeoutHTTPAdapter(HTTPAdapter):
         return super().send(request, **kwargs)
 
 
-def _scrub_credentials(text: str) -> str:
-    return _CREDENTIAL_URL_RE.sub("://[REDACTED]@", text or "")
-
-
-_ALLOWLISTED_ERROR_PREFIXES = (
-    "This video is unavailable",
-    "Captions are disabled for this video.",
-    "No captions were found for this video.",
-    "Age-restricted videos are not supported.",
-    "Live streams are not supported.",
-    "Video exceeds maximum allowed duration",
-    "Could not verify video duration for visual analysis",
-    "Visual analysis is unavailable on this server.",
-    "Visual analysis timed out",
-    "AI video service is temporarily busy.",
-    "YouTube temporarily blocked transcript access",
-    "No usable transcript text could be extracted",
-    "No usable visual content could be extracted",
-    "Transcript exceeds maximum supported",
-)
+def _get_gemini_client() -> Any:
+    return get_gemini_client(
+        api_key=getattr(settings, "GEMINI_API_KEY", ""),
+        required=True,
+    )
 
 
 def _is_allowlisted_error(msg: str) -> bool:
@@ -157,6 +169,67 @@ def _is_proxy_retryable_error(exc: Exception) -> bool:
         resp = getattr(exc, "response", None)
         return resp is not None and getattr(resp, "status_code", None) == 429
     return False
+
+
+def _is_model_unavailable_error(exc: Exception) -> bool:
+    """Detect model-specific 404/unsupported errors without false-positives on non-model errors."""
+    status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if status_code == 404:
+        return True
+    msg = str(exc).lower()
+    has_model_context = any(k in msg for k in ("model", "models/"))
+    if _MODEL_404_RE.search(msg) and (has_model_context or "not_found" in msg):
+        return True
+    if "not_found" in msg and has_model_context:
+        return True
+    return has_model_context and any(
+        phrase in msg
+        for phrase in (
+            "is not found",
+            "model not found",
+            "not supported for generatecontent",
+            "unsupported model",
+            "model not available",
+        )
+    )
+
+
+def _append_bounded_snippet(
+    raw_snippets: List[Dict[str, Any]],
+    text_val: str,
+    start_val: float,
+    dur_val: float,
+    total_chars: int,
+    max_duration: int,
+    *,
+    clamp_non_finite: bool = False,
+) -> int:
+    """Validate and append one snippet while enforcing count, duration, and char caps."""
+    if len(raw_snippets) >= MAX_TRANSCRIPT_SNIPPETS:
+        raise ValueError("Transcript exceeds maximum supported length.")
+
+    if not (math.isfinite(start_val) and math.isfinite(dur_val)):
+        if not clamp_non_finite:
+            return total_chars
+        start_val = start_val if math.isfinite(start_val) else 0.0
+        dur_val = dur_val if math.isfinite(dur_val) else 0.0
+
+    start_val = max(0.0, start_val)
+    dur_val = max(0.0, dur_val)
+    if (start_val + dur_val) > (max_duration + DURATION_GRACE_SECONDS):
+        mins = max_duration // 60
+        raise ValueError(f"Video exceeds maximum allowed duration of {mins} minutes.")
+
+    next_total_chars = total_chars + len(text_val)
+    if next_total_chars > MAX_TRANSCRIPT_CHARS:
+        raise ValueError("Transcript exceeds maximum supported length.")
+
+    raw_snippets.append({
+        "text": text_val,
+        "start": start_val,
+        "duration": dur_val,
+    })
+    return next_total_chars
 
 
 def _fetch_oembed_title(video_id: str) -> str:
@@ -223,6 +296,15 @@ def _extract_json_object_after(text: str, marker: str) -> Optional[Dict[str, Any
     return None
 
 
+def _parse_length_seconds(raw_len: Any) -> Optional[int]:
+    if raw_len is None:
+        return None
+    try:
+        return int(str(raw_len))
+    except (TypeError, ValueError):
+        return None
+
+
 def _fetch_watch_duration_and_live(video_id: str) -> Tuple[Optional[int], bool]:
     """
     Inspect public canonical YouTube watch HTML in a single O(n) capped streaming read
@@ -254,12 +336,7 @@ def _fetch_watch_duration_and_live(video_id: str) -> Tuple[Optional[int], bool]:
         if video_details:
             if video_details.get("isLive") is True:
                 is_live = True
-            raw_len = video_details.get("lengthSeconds")
-            if raw_len is not None:
-                try:
-                    duration = int(str(raw_len))
-                except (TypeError, ValueError):
-                    duration = None
+            duration = _parse_length_seconds(video_details.get("lengthSeconds"))
 
         broadcast = _extract_json_object_after(text, '"liveBroadcastDetails":')
         if broadcast and broadcast.get("isLiveNow") is True:
@@ -267,11 +344,8 @@ def _fetch_watch_duration_and_live(video_id: str) -> Tuple[Optional[int], bool]:
 
         if duration is None:
             micro = _extract_json_object_after(text, '"playerMicroformatRenderer":')
-            if micro and micro.get("lengthSeconds") is not None:
-                try:
-                    duration = int(str(micro["lengthSeconds"]))
-                except (TypeError, ValueError):
-                    duration = None
+            if micro:
+                duration = _parse_length_seconds(micro.get("lengthSeconds"))
     except Exception as exc:
         logger.warning("Watch metadata duration check failed for %s: %s", video_id, type(exc).__name__)
     return duration, is_live
@@ -333,12 +407,9 @@ def _fetch_transcript_with_api(
         transcript = _select_best_transcript(transcript_list, preferred_language)
         fetched = transcript.fetch()
         max_duration = int(getattr(settings, "MAX_VIDEO_DURATION_SECONDS", 5400))
-        max_allowed_with_grace = max_duration + DURATION_GRACE_SECONDS
         raw_snippets: List[Dict[str, Any]] = []
         total_chars = 0
         for sn in fetched:
-            if len(raw_snippets) >= MAX_TRANSCRIPT_SNIPPETS:
-                raise ValueError("Transcript exceeds maximum supported length.")
             if isinstance(sn, dict):
                 text_val = str(sn.get("text") or "")
                 start_val = float(sn.get("start") or 0.0)
@@ -348,29 +419,46 @@ def _fetch_transcript_with_api(
                 start_val = float(getattr(sn, "start", 0.0) or 0.0)
                 dur_val = float(getattr(sn, "duration", 0.0) or 0.0)
 
-            if not (math.isfinite(start_val) and math.isfinite(dur_val)):
-                continue
-            start_val = max(0.0, start_val)
-            dur_val = max(0.0, dur_val)
-            if (start_val + dur_val) > max_allowed_with_grace:
-                mins = max_duration // 60
-                raise ValueError(f"Video exceeds maximum allowed duration of {mins} minutes.")
-            total_chars += len(text_val)
-            if total_chars > MAX_TRANSCRIPT_CHARS:
-                raise ValueError("Transcript exceeds maximum supported length.")
-            raw_snippets.append({
-                "text": text_val,
-                "start": start_val,
-                "duration": dur_val,
-            })
+            total_chars = _append_bounded_snippet(
+                raw_snippets,
+                text_val,
+                start_val,
+                dur_val,
+                total_chars,
+                max_duration,
+                clamp_non_finite=False,
+            )
         lang_code = str(getattr(fetched, "language_code", None) or preferred_language or "en")
         return raw_snippets, lang_code
     finally:
         session.close()
 
 
-SUPADATA_TRANSCRIPT_URL = "https://api.supadata.ai/v1/transcript"
-MAX_SUPADATA_BYTES = 5_000_000
+def _parse_supadata_snippets(content: List[Any], max_dur: int) -> List[Dict[str, Any]]:
+    """Convert Supadata millisecond transcript entries into bounded second-based snippets."""
+    raw_snippets: List[Dict[str, Any]] = []
+    total_chars = 0
+    for item in content:
+        if not isinstance(item, dict):
+            continue
+        text_val = html.unescape(str(item.get("text") or "")).strip()
+        if not text_val:
+            continue
+        try:
+            offset_ms = float(item.get("offset") or 0.0)
+            dur_ms = float(item.get("duration") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        total_chars = _append_bounded_snippet(
+            raw_snippets,
+            text_val,
+            offset_ms / 1000.0,
+            dur_ms / 1000.0,
+            total_chars,
+            max_dur,
+            clamp_non_finite=True,
+        )
+    return raw_snippets
 
 
 def _fetch_transcript_with_supadata(
@@ -422,8 +510,11 @@ def _fetch_transcript_with_supadata(
 
                     raw = bytearray()
                     for chunk in resp.iter_bytes():
-                        raw.extend(chunk)
-                        if len(raw) > MAX_SUPADATA_BYTES:
+                        remaining = MAX_SUPADATA_BYTES - len(raw)
+                        if remaining < 0 or (remaining == 0 and chunk):
+                            raise ValueError("Transcript exceeds maximum supported length.")
+                        raw.extend(chunk[:remaining])
+                        if len(chunk) > remaining:
                             raise ValueError("Transcript exceeds maximum supported length.")
                     data = json.loads(raw.decode("utf-8", errors="replace"))
             except _NoCaptionsError:
@@ -431,10 +522,18 @@ def _fetch_transcript_with_supadata(
             except ValueError as val_err:
                 if _is_allowlisted_error(str(val_err).strip()):
                     raise
-                logger.warning("Supadata response parse error (video_id=%s): %s", video_id, type(val_err).__name__)
+                logger.warning(
+                    "Supadata response parse error (video_id=%s): %s",
+                    video_id,
+                    type(val_err).__name__,
+                )
                 return None
             except Exception as exc:
-                logger.warning("Supadata request failed (video_id=%s): %s", video_id, type(exc).__name__)
+                logger.warning(
+                    "Supadata request failed (video_id=%s): %s",
+                    video_id,
+                    type(exc).__name__,
+                )
                 return None
 
             content = data.get("content") if isinstance(data, dict) else None
@@ -443,39 +542,7 @@ def _fetch_transcript_with_supadata(
                     continue
                 raise _NoCaptionsError("No captions were found for this video.")
 
-            raw_snippets: List[Dict[str, Any]] = []
-            total_chars = 0
-            for item in content:
-                if not isinstance(item, dict):
-                    continue
-                text_val = html.unescape(str(item.get("text") or "")).strip()
-                if not text_val:
-                    continue
-                if len(raw_snippets) >= MAX_TRANSCRIPT_SNIPPETS:
-                    raise ValueError("Transcript exceeds maximum supported length.")
-                try:
-                    offset_ms = float(item.get("offset") or 0.0)
-                    dur_ms = float(item.get("duration") or 0.0)
-                except (TypeError, ValueError):
-                    continue
-                start_val = offset_ms / 1000.0
-                dur_val = dur_ms / 1000.0
-                if not math.isfinite(start_val) or start_val < 0:
-                    start_val = 0.0
-                if not math.isfinite(dur_val) or dur_val < 0:
-                    dur_val = 0.0
-                if (start_val + dur_val) > (max_dur + DURATION_GRACE_SECONDS):
-                    mins = max_dur // 60
-                    raise ValueError(f"Video exceeds maximum allowed duration of {mins} minutes.")
-                total_chars += len(text_val)
-                if total_chars > MAX_TRANSCRIPT_CHARS:
-                    raise ValueError("Transcript exceeds maximum supported length.")
-                raw_snippets.append({
-                    "text": text_val,
-                    "start": start_val,
-                    "duration": dur_val,
-                })
-
+            raw_snippets = _parse_supadata_snippets(content, max_dur)
             if not raw_snippets:
                 raise _NoCaptionsError("No captions were found for this video.")
 
@@ -483,6 +550,71 @@ def _fetch_transcript_with_supadata(
             return raw_snippets, resolved_lang
 
     return None
+
+
+def _handle_yt_transcript_error(
+    err: Exception,
+    video_id: str,
+    *,
+    is_proxy_attempt: bool,
+) -> None:
+    """
+    Map youtube-transcript-api errors uniformly across Tier 1 and Tier 2.
+    Always breaks exception chains (`from None`) so proxy credentials never leak in tracebacks.
+    Returns normally ONLY on Tier 1 errors eligible for Tier 2 proxy retry.
+    """
+    if isinstance(err, TranscriptsDisabled):
+        raise _NoCaptionsError("Captions are disabled for this video.") from None
+    if isinstance(err, NoTranscriptFound):
+        raise _NoCaptionsError("No captions were found for this video.") from None
+    if isinstance(err, AgeRestricted):
+        raise ValueError("Age-restricted videos are not supported.") from None
+    if isinstance(err, VideoUnavailable):
+        if is_proxy_attempt:
+            logger.warning(
+                "Tier 2 proxy also failed for video_id=%s (%s).",
+                video_id,
+                type(err).__name__,
+            )
+            raise ValueError("This video is unavailable or private.") from None
+        return
+    if isinstance(err, VideoUnplayable):
+        if is_proxy_attempt:
+            logger.warning(
+                "Tier 2 proxy also failed for video_id=%s (%s).",
+                video_id,
+                type(err).__name__,
+            )
+            raise ValueError("This video is unavailable or private.") from None
+        return
+    if isinstance(err, ValueError):
+        if not is_proxy_attempt or _is_allowlisted_error(str(err).strip()):
+            raise
+        logger.error("Tier 2 proxy validation/value error for %s: %s", video_id, type(err).__name__)
+        raise RuntimeError(
+            "YouTube temporarily blocked transcript access from this server. "
+            "Please try again later."
+        ) from None
+    if is_proxy_attempt:
+        logger.error(
+            "Tier 2 proxy transcript fetch failed for %s: %s",
+            video_id,
+            type(err).__name__,
+        )
+        raise RuntimeError(
+            "YouTube temporarily blocked transcript access from this server. "
+            "Please try again later."
+        ) from None
+    if not _is_proxy_retryable_error(err):
+        raise
+
+
+def _resolve_proxy_url() -> Optional[str]:
+    try:
+        return validate_proxy_url(getattr(settings, "YOUTUBE_PROXY_URL", ""))
+    except ValueError as cfg_err:
+        logger.error("Invalid YOUTUBE_PROXY_URL configuration: %s", cfg_err)
+        return None
 
 
 def _extract_transcript_tiered(
@@ -509,29 +641,17 @@ def _extract_transcript_tiered(
         )
         return snippets, "yt_transcript", lang_code
     except Exception as tier1_err:
-        if isinstance(tier1_err, TranscriptsDisabled):
-            raise _NoCaptionsError("Captions are disabled for this video.") from None
-        if isinstance(tier1_err, NoTranscriptFound):
-            raise _NoCaptionsError("No captions were found for this video.") from None
-        if isinstance(tier1_err, AgeRestricted):
-            raise ValueError("Age-restricted videos are not supported.") from None
-        if isinstance(tier1_err, VideoUnavailable):
-            raise ValueError("This video is unavailable or private.") from None
-        if isinstance(tier1_err, ValueError):
-            raise
+        _handle_yt_transcript_error(tier1_err, video_id, is_proxy_attempt=False)
 
-        is_unplayable = isinstance(tier1_err, VideoUnplayable)
-        if not is_unplayable and not _is_proxy_retryable_error(tier1_err):
-            raise
-
-        proxy_url = None
-        try:
-            proxy_url = validate_proxy_url(getattr(settings, "YOUTUBE_PROXY_URL", ""))
-        except ValueError as cfg_err:
-            logger.error("Invalid YOUTUBE_PROXY_URL configuration: %s", cfg_err)
-            proxy_url = None
-
+        proxy_url = _resolve_proxy_url()
         if not proxy_url:
+            if isinstance(tier1_err, VideoUnavailable):
+                logger.warning(
+                    "YouTube transcript unavailable for video_id=%s (%s) and no YOUTUBE_PROXY_URL set.",
+                    video_id,
+                    type(tier1_err).__name__,
+                )
+                raise ValueError("This video is unavailable or private.") from None
             logger.warning(
                 "YouTube transcript blocked/failed for video_id=%s (%s) and no YOUTUBE_PROXY_URL set.",
                 video_id,
@@ -542,7 +662,7 @@ def _extract_transcript_tiered(
                 "Please try again later."
             ) from None
 
-        if is_unplayable:
+        if isinstance(tier1_err, (VideoUnavailable, VideoUnplayable)):
             logger.info(
                 "YouTube Tier 1 returned %s for video_id=%s; retrying via Tier 2 proxy.",
                 type(tier1_err).__name__,
@@ -556,38 +676,9 @@ def _extract_transcript_tiered(
                 proxy_url=proxy_url,
             )
             return snippets, "yt_proxy", lang_code
-        except TranscriptsDisabled:
-            raise _NoCaptionsError("Captions are disabled for this video.") from None
-        except NoTranscriptFound:
-            raise _NoCaptionsError("No captions were found for this video.") from None
-        except AgeRestricted:
-            raise ValueError("Age-restricted videos are not supported.") from None
-        except (VideoUnavailable, VideoUnplayable) as unavail_err:
-            logger.warning(
-                "Tier 2 proxy also failed for video_id=%s (%s).",
-                video_id,
-                type(unavail_err).__name__,
-            )
-            raise ValueError("This video is unavailable or private.") from None
-        except ValueError as val_err:
-            if _is_allowlisted_error(str(val_err).strip()):
-                raise
-            logger.error("Tier 2 proxy validation/value error for %s: %s", video_id, type(val_err).__name__)
-            raise RuntimeError(
-                "YouTube temporarily blocked transcript access from this server. "
-                "Please try again later."
-            ) from None
         except Exception as proxy_err:
-            # Break exception chain with `from None` so proxy credentials never appear in tracebacks.
-            logger.error(
-                "Tier 2 proxy transcript fetch failed for %s: %s",
-                video_id,
-                type(proxy_err).__name__,
-            )
-            raise RuntimeError(
-                "YouTube temporarily blocked transcript access from this server. "
-                "Please try again later."
-            ) from None
+            _handle_yt_transcript_error(proxy_err, video_id, is_proxy_attempt=True)
+            raise  # unreachable; keeps type checkers satisfied
 
 
 def _parse_timestamped_notes(
@@ -614,10 +705,7 @@ def _parse_timestamped_notes(
             break
 
         g1, g2, g3, body = match.groups()
-        if g3 is not None:
-            start_s = int(g1) * 3600 + int(g2) * 60 + int(g3)
-        else:
-            start_s = int(g1) * 60 + int(g2)
+        start_s = int(g1) * 3600 + int(g2) * 60 + int(g3) if g3 is not None else int(g1) * 60 + int(g2)
         if max_duration is not None and start_s > max_duration + DURATION_GRACE_SECONDS:
             start_s = max_duration
         clean_body = _HTML_TAG_RE.sub("", body).strip()
@@ -629,7 +717,6 @@ def _parse_timestamped_notes(
             entries.append((float(max(0, start_s)), clean_body))
 
     if not entries:
-        # Fallback: single 00:00 block if model omitted brackets.
         cleaned_all = _HTML_TAG_RE.sub("", re.sub(r"\s+", " ", bounded)).strip()
         if not cleaned_all:
             return []
@@ -639,8 +726,7 @@ def _parse_timestamped_notes(
     snippets: List[Dict[str, Any]] = []
     for idx, (start_s, text_val) in enumerate(entries):
         if idx + 1 < len(entries):
-            next_start = entries[idx + 1][0]
-            dur = max(0.0, next_start - start_s)
+            dur = max(0.0, entries[idx + 1][0] - start_s)
         elif max_duration is not None:
             dur = max(0.0, float(max_duration) - start_s)
         else:
@@ -649,44 +735,20 @@ def _parse_timestamped_notes(
     return snippets
 
 
-def _is_transient_gemini_error(exc: Exception) -> bool:
-    """Detect temporary Gemini 503/429 spikes suitable for retry/fallback."""
-    msg = str(exc).lower()
-    return any(
-        token in msg
-        for token in (
-            "503",
-            "unavailable",
-            "high demand",
-            "429",
-            "resource_exhausted",
-            "timeout",
-            "timed out",
-        )
-    )
-
-
-def _is_model_unavailable_error(exc: Exception) -> bool:
-    """Detect 404/unsupported model errors so fallback can try another candidate."""
-    msg = str(exc).lower()
-    return "404" in msg or "not_found" in msg or "not found" in msg or "not supported" in msg
-
-
 def _extract_with_gemini_video(
     video_id: str,
     preferred_language: str,
     duration_seconds: Optional[int],
 ) -> Tuple[List[Dict[str, Any]], str, str]:
     """
-    Tier 3 (opt-in include_visuals=True OR confirmed zero captions):
+    Tier 3 (opt-in include_visuals=True or fallback on _NoCaptionsError/_TranscriptBlockedError):
     Pass public canonical YouTube URL via Part.from_uri to Gemini (google-genai==0.3.0).
-    Retries once on transient 503/429 errors and falls back across Gemini Flash models.
-    NEVER called for IP-blocked/429/timeout transcript failures.
+    Retries once on transient 503/429 errors and falls back across GEMINI_VIDEO_MODELS.
     """
     if not getattr(settings, "GEMINI_API_KEY", ""):
         raise RuntimeError("Visual analysis is unavailable on this server.")
 
-    max_gemini_dur = int(getattr(settings, "MAX_GEMINI_VIDEO_DURATION_SECONDS", 2700))
+    max_gemini_dur = int(getattr(settings, "MAX_GEMINI_VIDEO_DURATION_SECONDS", 1800))
     if duration_seconds is None or duration_seconds <= 0:
         raise ValueError(
             f"Could not verify video duration for visual analysis (limit: {max_gemini_dur // 60} minutes)."
@@ -696,6 +758,7 @@ def _extract_with_gemini_video(
             f"Video exceeds maximum allowed duration of {max_gemini_dur // 60} minutes for visual analysis."
         )
 
+    # Deferred import keeps cold startup lightweight when Tier 3 is unused.
     from google.genai import types
 
     canon_url = canonical_youtube_url(video_id)
@@ -883,10 +946,167 @@ def chunk_transcript_snippets(
 
         if idx >= n:
             break
-        next_idx = max(win_start_idx + 1, idx - overlap_snippets)
-        idx = next_idx
+        idx = max(win_start_idx + 1, idx - overlap_snippets)
 
     return windows
+
+
+async def _enforce_implicit_visual_quota(db: AsyncSession, user_id: Any) -> bool:
+    """Return True if implicit Tier 3 fallback fits within the user's video_visual hourly quota."""
+    max_visual = int(getattr(settings, "MAX_VISUAL_VIDEOS_PER_HOUR_PER_USER", 3))
+    rl = await check_rate_limit(
+        user_id=user_id,
+        bucket="video_visual",
+        limit=max_visual,
+        window_seconds=3600,
+    )
+    if not rl.allowed:
+        return False
+    if rl.backend == "redis":
+        return True
+    from datetime import timedelta
+    from sqlalchemy import func
+
+    one_hour_ago = datetime.now(timezone.utc) - timedelta(hours=1)
+    count_res = await db.execute(
+        select(func.count(Document.id)).where(
+            Document.user_id == user_id,
+            Document.source_type == "youtube",
+            Document.extraction_method == "gemini_video",
+            Document.created_at >= one_hour_ago,
+        )
+    )
+    return int(count_res.scalar() or 0) < max_visual
+
+
+async def _run_tier3_gemini_fallback(
+    db: AsyncSession,
+    job_id: Any,
+    video_id: str,
+    preferred_language: str,
+    loop: asyncio.AbstractEventLoop,
+    *,
+    progress: int,
+    step_label: str,
+    fallback_reason: Optional[Exception] = None,
+    user_id: Any = None,
+) -> Tuple[List[Dict[str, Any]], str, str, Optional[int]]:
+    """Run quota/duration/live checks and invoke Tier 3 Gemini video extraction with timeout."""
+    if fallback_reason is not None and user_id is not None:
+        if not await _enforce_implicit_visual_quota(db, user_id):
+            logger.warning(
+                "Skipping implicit Tier 3 fallback for video_id=%s: video_visual hourly limit reached.",
+                video_id,
+            )
+            raise ValueError("Too many AI video requests. Please try again later.") from None
+
+    await update_job_status(db, job_id, JobStatus.RUNNING, progress, step_label)
+    meta_duration, is_live = await loop.run_in_executor(
+        None, _fetch_watch_duration_and_live, video_id
+    )
+    if is_live:
+        raise ValueError("Live streams are not supported.") from None
+
+    try:
+        snippets, extraction_method, lang_code = await asyncio.wait_for(
+            loop.run_in_executor(
+                None,
+                _extract_with_gemini_video,
+                video_id,
+                preferred_language,
+                meta_duration,
+            ),
+            timeout=GEMINI_VIDEO_TIMEOUT_SECONDS,
+        )
+        return snippets, extraction_method, lang_code, meta_duration
+    except asyncio.TimeoutError:
+        raise RuntimeError("Visual analysis timed out. Please try a shorter video.") from None
+    except Exception as fallback_err:
+        if fallback_reason is None:
+            raise
+        if getattr(settings, "GEMINI_API_KEY", "") and _is_allowlisted_error(str(fallback_err).strip()):
+            raise fallback_err from None
+        logger.warning(
+            "Implicit Tier 3 fallback skipped/failed for %s: %s",
+            video_id,
+            type(fallback_err).__name__,
+        )
+        raise ValueError(str(fallback_reason)) from None
+
+
+def _compute_verified_duration(
+    snippets: List[Dict[str, Any]],
+    extraction_method: str,
+    meta_duration: Optional[int],
+) -> int:
+    """Compute video duration in seconds and enforce MAX_VIDEO_DURATION_SECONDS for transcript tiers."""
+    if extraction_method == "gemini_video":
+        return int(meta_duration or 0)
+
+    valid_ends = []
+    for s in snippets:
+        st = float(s.get("start") or 0.0)
+        du = float(s.get("duration") or 0.0)
+        if math.isfinite(st) and math.isfinite(du):
+            valid_ends.append(max(0.0, st) + max(0.0, du))
+    duration_seconds = int(math.ceil(max(valid_ends))) if valid_ends else 0
+    max_duration = int(getattr(settings, "MAX_VIDEO_DURATION_SECONDS", 5400))
+    if duration_seconds > max_duration + DURATION_GRACE_SECONDS:
+        mins = max_duration // 60
+        raise ValueError(f"Video exceeds maximum allowed duration of {mins} minutes.")
+    return duration_seconds
+
+
+def _build_video_point_and_chunk(
+    doc: Document,
+    user_id_str: str,
+    chat_id_str: str,
+    title: str,
+    canon_url: str,
+    video_id: str,
+    extraction_method: str,
+    global_i: int,
+    chunk_uuid: uuid.UUID,
+    chunk_dict: Dict[str, Any],
+) -> Tuple[Dict[str, Any], DocumentChunk]:
+    """Build Qdrant payload and matching DocumentChunk row for a YouTube video window."""
+    chunk_text_data = str(chunk_dict["text"])
+    start_seconds = int(chunk_dict["start_seconds"])
+    end_seconds = int(chunk_dict["end_seconds"])
+    locator = str(chunk_dict["locator"])
+    payload = {
+        "chunk_id": str(chunk_uuid),
+        "user_id": user_id_str,
+        "chat_id": chat_id_str,
+        "document_id": str(doc.id),
+        "source_type": "youtube",
+        "extraction_method": extraction_method,
+        "filename": title,
+        "source_url": canon_url,
+        "external_id": video_id,
+        "chunk_index": global_i,
+        "page_number": None,
+        "start_seconds": start_seconds,
+        "end_seconds": end_seconds,
+        "locator": locator,
+        "chunk_text": chunk_text_data,
+        "text": chunk_text_data,
+    }
+    db_chunk = DocumentChunk(
+        id=chunk_uuid,
+        document_id=doc.id,
+        chat_id=doc.chat_id,
+        user_id=doc.user_id,
+        chunk_index=global_i,
+        page_number=None,
+        start_seconds=start_seconds,
+        end_seconds=end_seconds,
+        locator=locator,
+        text=chunk_text_data,
+        char_count=len(chunk_text_data),
+        qdrant_point_id=chunk_uuid,
+    )
+    return payload, db_chunk
 
 
 async def process_video_async(
@@ -896,9 +1116,9 @@ async def process_video_async(
 ):
     """
     Asynchronous YouTube video ingestion pipeline:
-    - include_visuals=True -> Tier 3 Gemini visual extraction (<=45 min, AI notes).
-    - include_visuals=False -> Tier 1 youtube-transcript-api -> Tier 2 optional proxy
-      -> Tier 3 Gemini ONLY when captions are confirmed absent/disabled (NEVER on IP blocks).
+    - include_visuals=True -> Tier 3 Gemini visual extraction (within MAX_GEMINI_VIDEO_DURATION_SECONDS).
+    - include_visuals=False -> Tier 0 optional Supadata -> Tier 1 youtube-transcript-api
+      -> Tier 2 optional proxy -> Tier 3 Gemini fallback on _NoCaptionsError/_TranscriptBlockedError.
     """
     logger.info("Starting async video processing for doc: %s (visuals=%s)", document_id, include_visuals)
     try:
@@ -910,6 +1130,10 @@ async def process_video_async(
     user_id_str: Optional[str] = None
     chat_id_str: Optional[str] = None
     upserted_any = False
+
+    def _mark_upserted() -> None:
+        nonlocal upserted_any
+        upserted_any = True
 
     async with AsyncSessionLocal() as db:
         try:
@@ -941,47 +1165,27 @@ async def process_video_async(
             doc.source_url = canon_url
             await db.commit()
 
-            snippets: List[Dict[str, Any]]
-            extraction_method: str
-            lang_code: str
             meta_duration: Optional[int] = None
-
             if include_visuals:
-                await update_job_status(
-                    db, job.id, JobStatus.RUNNING, 30, "Analyzing video visuals with AI"
+                snippets, extraction_method, lang_code, meta_duration = await _run_tier3_gemini_fallback(
+                    db,
+                    job.id,
+                    video_id,
+                    preferred_language,
+                    loop,
+                    progress=30,
+                    step_label="Analyzing video visuals with AI",
                 )
-                meta_duration, is_live = await loop.run_in_executor(
-                    None, _fetch_watch_duration_and_live, video_id
-                )
-                if is_live:
-                    raise ValueError("Live streams are not supported.")
-                try:
-                    snippets, extraction_method, lang_code = await asyncio.wait_for(
-                        loop.run_in_executor(
-                            None,
-                            _extract_with_gemini_video,
-                            video_id,
-                            preferred_language,
-                            meta_duration,
-                        ),
-                        timeout=GEMINI_VIDEO_TIMEOUT_SECONDS,
-                    )
-                except asyncio.TimeoutError:
-                    raise RuntimeError("Visual analysis timed out. Please try a shorter video.") from None
             else:
                 await update_job_status(db, job.id, JobStatus.RUNNING, 35, "Fetching transcript")
                 try:
                     snippets, extraction_method, lang_code = await loop.run_in_executor(
-                        None,
-                        _extract_transcript_tiered,
-                        video_id,
-                        preferred_language,
+                        None, _extract_transcript_tiered, video_id, preferred_language
                     )
                 except (_NoCaptionsError, _TranscriptBlockedError) as fallback_reason:
-                    is_no_cap = isinstance(fallback_reason, _NoCaptionsError)
                     step_label = (
                         "No captions — generating AI notes"
-                        if is_no_cap
+                        if isinstance(fallback_reason, _NoCaptionsError)
                         else "Analyzing video with AI"
                     )
                     logger.info(
@@ -989,57 +1193,22 @@ async def process_video_async(
                         video_id,
                         type(fallback_reason).__name__,
                     )
-                    await update_job_status(
-                        db, job.id, JobStatus.RUNNING, 45, step_label
+                    snippets, extraction_method, lang_code, meta_duration = await _run_tier3_gemini_fallback(
+                        db,
+                        job.id,
+                        video_id,
+                        preferred_language,
+                        loop,
+                        progress=45,
+                        step_label=step_label,
+                        fallback_reason=fallback_reason,
+                        user_id=doc.user_id,
                     )
-                    meta_duration, is_live = await loop.run_in_executor(
-                        None, _fetch_watch_duration_and_live, video_id
-                    )
-                    if is_live:
-                        raise ValueError("Live streams are not supported.") from None
-                    try:
-                        snippets, extraction_method, lang_code = await asyncio.wait_for(
-                            loop.run_in_executor(
-                                None,
-                                _extract_with_gemini_video,
-                                video_id,
-                                preferred_language,
-                                meta_duration,
-                            ),
-                            timeout=GEMINI_VIDEO_TIMEOUT_SECONDS,
-                        )
-                    except asyncio.TimeoutError:
-                        raise RuntimeError("Visual analysis timed out. Please try a shorter video.") from None
-                    except Exception as fallback_err:
-                        if getattr(settings, "GEMINI_API_KEY", "") and _is_allowlisted_error(
-                            str(fallback_err).strip()
-                        ):
-                            raise fallback_err from None
-                        logger.warning(
-                            "Implicit Tier 3 fallback skipped/failed for %s: %s",
-                            video_id,
-                            type(fallback_err).__name__,
-                        )
-                        raise ValueError(str(fallback_reason)) from None
 
             if not snippets:
                 raise ValueError("No usable transcript text could be extracted from this video.")
 
-            if extraction_method == "gemini_video":
-                duration_seconds = int(meta_duration or 0)
-            else:
-                valid_ends = []
-                for s in snippets:
-                    st = float(s.get("start") or 0.0)
-                    du = float(s.get("duration") or 0.0)
-                    if math.isfinite(st) and math.isfinite(du):
-                        valid_ends.append(max(0.0, st) + max(0.0, du))
-                duration_seconds = int(math.ceil(max(valid_ends))) if valid_ends else 0
-                max_duration = int(getattr(settings, "MAX_VIDEO_DURATION_SECONDS", 5400))
-                if duration_seconds > max_duration + DURATION_GRACE_SECONDS:
-                    mins = max_duration // 60
-                    raise ValueError(f"Video exceeds maximum allowed duration of {mins} minutes.")
-
+            duration_seconds = _compute_verified_duration(snippets, extraction_method, meta_duration)
             doc.duration_seconds = duration_seconds
             doc.extraction_method = extraction_method
             await db.commit()
@@ -1055,67 +1224,25 @@ async def process_video_async(
             await update_job_status(
                 db, job.id, JobStatus.RUNNING, 85, "Generating & indexing embeddings"
             )
-
-            db_chunks: List[DocumentChunk] = []
-            for batch_start in range(0, len(chunks), BATCH_SIZE):
-                batch_dicts = chunks[batch_start : batch_start + BATCH_SIZE]
-                batch_texts = [str(c["text"]) for c in batch_dicts]
-                await asyncio.sleep(0)
-
-                batch_embs = await get_gemini_embeddings_batch_async(batch_texts)
-                batch_points: List[PointStruct] = []
-
-                for i, (chunk_dict, emb) in enumerate(zip(batch_dicts, batch_embs)):
-                    global_i = batch_start + i
-                    chunk_uuid = uuid.uuid4()
-                    chunk_id = str(chunk_uuid)
-                    chunk_text_data = str(chunk_dict["text"])
-                    start_seconds = int(chunk_dict["start_seconds"])
-                    end_seconds = int(chunk_dict["end_seconds"])
-                    locator = str(chunk_dict["locator"])
-
-                    payload = {
-                        "chunk_id": chunk_id,
-                        "user_id": user_id_str,
-                        "chat_id": chat_id_str,
-                        "document_id": str(doc.id),
-                        "source_type": "youtube",
-                        "extraction_method": extraction_method,
-                        "filename": title,
-                        "source_url": canon_url,
-                        "external_id": video_id,
-                        "chunk_index": global_i,
-                        "page_number": None,
-                        "start_seconds": start_seconds,
-                        "end_seconds": end_seconds,
-                        "locator": locator,
-                        "chunk_text": chunk_text_data,
-                        "text": chunk_text_data,
-                    }
-
-                    batch_points.append(
-                        PointStruct(id=chunk_id, vector=list(emb), payload=payload)
-                    )
-                    db_chunks.append(
-                        DocumentChunk(
-                            id=chunk_uuid,
-                            document_id=doc.id,
-                            chat_id=doc.chat_id,
-                            user_id=doc.user_id,
-                            chunk_index=global_i,
-                            page_number=None,
-                            start_seconds=start_seconds,
-                            end_seconds=end_seconds,
-                            locator=locator,
-                            text=chunk_text_data,
-                            char_count=len(chunk_text_data),
-                            qdrant_point_id=chunk_uuid,
-                        )
-                    )
-
-                upserted_any = True
-                await qdrant_client.upsert(collection_name=COLLECTION_NAME, points=batch_points)
-                batch_points.clear()
+            db_chunks = await upsert_chunks_batched(
+                chunks,
+                lambda idx, cid, cdict: _build_video_point_and_chunk(
+                    doc,
+                    user_id_str,
+                    chat_id_str,
+                    title,
+                    canon_url,
+                    video_id,
+                    extraction_method,
+                    idx,
+                    cid,
+                    cdict,
+                ),
+                embed_fn=get_gemini_embeddings_batch_async,
+                batch_size=BATCH_SIZE,
+                on_first_upsert=_mark_upserted,
+                qdrant=qdrant_client,
+            )
 
             db.add_all(db_chunks)
             doc.status = DocumentStatus.READY
@@ -1145,30 +1272,10 @@ async def process_video_async(
             if upserted_any and user_id_str and chat_id_str:
                 await _cleanup_partial_qdrant_points(user_id_str, chat_id_str, str(doc_uuid))
 
-            try:
-                async with AsyncSessionLocal() as err_db:
-                    now = datetime.now(timezone.utc)
-                    d_res = await err_db.execute(select(Document).where(Document.id == doc_uuid))
-                    err_doc = d_res.scalars().first()
-                    if err_doc:
-                        err_doc.status = DocumentStatus.FAILED
-                        err_doc.error_message = safe_error
-                        err_doc.processing_completed_at = now
-                        err_db.add(err_doc)
-
-                    j_res = await err_db.execute(
-                        select(ProcessingJob).where(ProcessingJob.document_id == doc_uuid)
-                    )
-                    err_job = j_res.scalars().first()
-                    if err_job:
-                        err_job.status = JobStatus.FAILED
-                        err_job.current_step = "Failed"
-                        err_job.error_message = safe_error
-                        err_job.completed_at = now
-                        err_db.add(err_job)
-
-                    await err_db.commit()
-            except Exception as db_err:
-                logger.error("Failed to record FAILED status for video %s: %s", document_id, db_err)
-
+            await mark_processing_failed(
+                doc_uuid,
+                safe_error,
+                log_label="video",
+                session_factory=AsyncSessionLocal,
+            )
             return {"document_id": document_id, "status": "failed", "error": safe_error}

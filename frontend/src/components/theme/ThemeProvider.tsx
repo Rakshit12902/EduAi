@@ -1,8 +1,8 @@
 'use client'
 
-import React, { createContext, useContext, useEffect, useState } from 'react'
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react'
 import axios from 'axios'
-import { supabase } from '@/lib/supabase'
+import { apiUrl, getAuthHeaders } from '@/lib/api'
 
 export type Theme = 'light' | 'dark' | 'system'
 export type AccentColor = 'emerald' | 'teal' | 'sky' | 'violet'
@@ -77,6 +77,7 @@ interface ThemeContextType {
   setTheme: (theme: Theme) => void
   accentColor: AccentColor
   setAccentColor: (color: AccentColor) => void
+  hydrateAccentColor: (color: AccentColor) => void
   activePalette: AccentPalette
 }
 
@@ -86,6 +87,7 @@ const ThemeContext = createContext<ThemeContextType>({
   setTheme: () => {},
   accentColor: 'teal',
   setAccentColor: () => {},
+  hydrateAccentColor: () => {},
   activePalette: ACCENT_PALETTES.teal
 })
 
@@ -94,7 +96,31 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>('light')
   const [accentColor, setAccentColorState] = useState<AccentColor>('teal')
 
-  const applyThemeClasses = (targetTheme: Theme, currentAccent: AccentColor): 'light' | 'dark' => {
+  const applyAccentVariables = useCallback((color: AccentColor, isDark: boolean) => {
+    if (typeof document === 'undefined') return
+    const root = document.documentElement
+    const palette = ACCENT_PALETTES[color] || ACCENT_PALETTES.teal
+
+    root.style.setProperty('--accent-primary', palette.primary)
+    root.style.setProperty('--accent-hover', palette.hover)
+    root.style.setProperty('--accent-light', isDark ? palette.darkLight : palette.light)
+    root.style.setProperty('--accent-border', isDark ? palette.darkBorder : palette.border)
+    root.style.setProperty('--accent-text', isDark ? palette.darkText : palette.text)
+    root.style.setProperty('--accent-ring', palette.ring)
+    root.style.setProperty('--color-primary', palette.primary)
+    root.setAttribute('data-accent', color)
+  }, [])
+
+  const hydrateAccentColor = useCallback((newColor: AccentColor) => {
+    setAccentColorState(newColor)
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('app_accent_color', newColor)
+    }
+    const isDark = typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
+    applyAccentVariables(newColor, isDark)
+  }, [applyAccentVariables])
+
+  const applyThemeClasses = useCallback((targetTheme: Theme, currentAccent: AccentColor): 'light' | 'dark' => {
     if (typeof document === 'undefined') return 'light'
     const root = document.documentElement
     root.classList.remove('light', 'dark')
@@ -112,34 +138,15 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     setResolvedTheme(effectiveTheme)
     applyAccentVariables(currentAccent, effectiveTheme === 'dark')
     return effectiveTheme
-  }
-
-  const applyAccentVariables = (color: AccentColor, isDark: boolean) => {
-    if (typeof document === 'undefined') return
-    const root = document.documentElement
-    const palette = ACCENT_PALETTES[color] || ACCENT_PALETTES.teal
-
-    root.style.setProperty('--accent-primary', palette.primary)
-    root.style.setProperty('--accent-hover', palette.hover)
-    root.style.setProperty('--accent-light', isDark ? palette.darkLight : palette.light)
-    root.style.setProperty('--accent-border', isDark ? palette.darkBorder : palette.border)
-    root.style.setProperty('--accent-text', isDark ? palette.darkText : palette.text)
-    root.style.setProperty('--accent-ring', palette.ring)
-    root.style.setProperty('--color-primary', palette.primary)
-    root.setAttribute('data-accent', color)
-  }
+  }, [applyAccentVariables])
 
   // Sync settings directly with backend in background
   const syncWithBackend = async (payload: { theme?: Theme; accent_color?: AccentColor }) => {
     try {
-      const { data: { session } } = await supabase.auth.getSession()
-      if (!session) return
+      const headers = await getAuthHeaders()
+      if (!headers) return
 
-      await axios.patch(
-        `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/settings/`,
-        payload,
-        { headers: { Authorization: `Bearer ${session.access_token}` } }
-      )
+      await axios.patch(apiUrl('/api/v1/settings/'), payload, { headers })
     } catch (err) {
       console.warn('Background theme sync warning:', err)
     }
@@ -157,13 +164,10 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     // 2. Fetch remote settings
     const fetchBackendTheme = async () => {
       try {
-        const { data: { session } } = await supabase.auth.getSession()
-        if (!session) return
+        const headers = await getAuthHeaders()
+        if (!headers) return
 
-        const res = await axios.get(
-          `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/settings/`,
-          { headers: { Authorization: `Bearer ${session.access_token}` } }
-        )
+        const res = await axios.get(apiUrl('/api/v1/settings/'), { headers })
 
         if (res.data) {
           const remoteTheme = res.data.theme as Theme | undefined
@@ -197,7 +201,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
 
     mediaQuery.addEventListener('change', handleSystemChange)
     return () => mediaQuery.removeEventListener('change', handleSystemChange)
-  }, [])
+  }, [applyThemeClasses])
 
   const setTheme = (newTheme: Theme) => {
     setThemeState(newTheme)
@@ -223,6 +227,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
         setTheme,
         accentColor,
         setAccentColor,
+        hydrateAccentColor,
         activePalette
       }}
     >

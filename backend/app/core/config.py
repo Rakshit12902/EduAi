@@ -27,7 +27,7 @@ class Settings(BaseSettings):
     GROQ_API_KEY: str
     GEMINI_API_KEY: str = ""
     
-    # Redis (optional — kept for future use)
+    # Redis (optional; enables atomic sliding-window rate limiting)
     REDIS_URL: str = ""
     
     # Qdrant

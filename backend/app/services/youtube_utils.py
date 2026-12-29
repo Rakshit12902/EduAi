@@ -2,6 +2,8 @@ import re
 from typing import Optional
 from urllib.parse import parse_qs, urlsplit
 
+from app.core.text_utils import sanitize_untrusted_text
+
 ALLOWED_YOUTUBE_HOSTS = frozenset({
     "youtube.com",
     "www.youtube.com",
@@ -11,7 +13,6 @@ ALLOWED_YOUTUBE_HOSTS = frozenset({
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 LANG_CODE_RE = re.compile(r"^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,4})?$")
-_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 
 def parse_youtube_url(raw_url: str) -> str:
@@ -112,13 +113,7 @@ def build_youtube_jump_url(
 
 def sanitize_video_title(raw_title: Optional[str], fallback: str = "YouTube Video") -> str:
     """Strip control chars and prompt delimiters from untrusted oEmbed video titles."""
-    text = _CTRL_CHARS_RE.sub(" ", str(raw_title or ""))
-    for ch in ("[", "]", "|", "<", ">", '"', "`"):
-        text = text.replace(ch, "")
-    text = re.sub(r"\s+", " ", text).strip()
-    if len(text) > 200:
-        text = text[:200].rstrip()
-    return text or fallback
+    return sanitize_untrusted_text(raw_title, max_len=200, fallback=fallback)
 
 
 def validate_preferred_language(raw_lang: Optional[str]) -> str:

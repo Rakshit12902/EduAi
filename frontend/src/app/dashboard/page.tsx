@@ -4,10 +4,74 @@ import { useState, useEffect, useRef } from 'react'
 import { useRouter } from 'next/navigation'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import axios from 'axios'
+import { apiUrl, extractApiErrorMessage, getAuthHeaders } from '@/lib/api'
+import { getUserDisplayName } from '@/lib/format'
 import { supabase } from '@/lib/supabase'
 import { UserMenu } from '@/components/layout/UserMenu'
 import ModelSelector from '@/components/chat/ModelSelector'
 import { useSidebar } from '@/components/layout/SidebarContext'
+
+const ACTION_CARDS = [
+  {
+    title: 'Explain a concept',
+    subtitle: 'Get simple, step-by-step explanations for any topic.',
+    prompt: 'Can you explain the Krebs cycle in simple terms, step by step?',
+    bgColor: 'bg-[#f0faf5] hover:bg-[#e5f7ed] border-emerald-100/90 hover:border-emerald-200 dark:bg-[#0b2016] dark:hover:bg-[#0f2c1f] dark:border-emerald-900/60 dark:hover:border-emerald-600/60',
+    iconBg: 'bg-[#dcfce7] dark:bg-emerald-950/80 text-[#059669] dark:text-emerald-400 border border-transparent dark:border-emerald-800/40',
+    arrowHover: 'group-hover:bg-[#059669] dark:group-hover:bg-emerald-500 group-hover:border-[#059669] dark:group-hover:border-emerald-500 group-hover:text-white',
+    icon: (
+      <svg className="w-5 h-5" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
+        <path strokeLinecap="round" strokeLinejoin="round" d="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5a3.375 3.375 0 00-3.375-3.375H8.25m0 12.75h7.5m-7.5 3H12M10.5 2.25H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 00-9-9z" />
+      </svg>
+    ),
+  },
+  {
+    title: 'Summarize my notes',
+    subtitle: 'Turn your study materials into clear and concise summaries.',
+    prompt: 'Summarize the key points from my Linear Algebra Problem Sets document.',
+    bgColor: 'bg-[#f6f4fe] hover:bg-[#eeeafd] border-purple-100/90 hover:border-purple-200 dark:bg-[#19142d] dark:hover:bg-[#231c40] dark:border-purple-900/60 dark:hover:border-purple-600/60',
+    iconBg: 'bg-[#ede9fe] dark:bg-purple-950/80 text-[#7c3aed] dark:text-purple-400 border border-transparent dark:border-purple-800/40',
+    arrowHover: 'group-hover:bg-[#7c3aed] dark:group-hover:bg-purple-500 group-hover:border-[#7c3aed] dark:group-hover:border-purple-500 group-hover:text-white',
+    icon: (
+      <svg className="w-5 h-5" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
+        <path strokeLinecap="round" strokeLinejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25H12" />
+      </svg>
+    ),
+  },
+  {
+    title: 'Quiz me',
+    subtitle: 'Test your understanding with custom questions.',
+    prompt: "Quiz me with 5 questions on Newton's laws of motion.",
+    bgColor: 'bg-[#f0f8fe] hover:bg-[#e4f3fd] border-sky-100/90 hover:border-sky-200 dark:bg-[#0c1e33] dark:hover:bg-[#112947] dark:border-sky-900/60 dark:hover:border-sky-600/60',
+    iconBg: 'bg-[#e0f2fe] dark:bg-sky-950/80 text-[#0284c7] dark:text-sky-400 border border-transparent dark:border-sky-800/40',
+    arrowHover: 'group-hover:bg-[#0284c7] dark:group-hover:bg-sky-500 group-hover:border-[#0284c7] dark:group-hover:border-sky-500 group-hover:text-white',
+    icon: (
+      <svg className="w-5 h-5" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
+        <path strokeLinecap="round" strokeLinejoin="round" d="M9.879 7.519c1.171-1.025 3.071-1.025 4.242 0 1.172 1.025 1.172 2.687 0 3.712-.203.179-.43.326-.67.442-.745.361-1.45.999-1.45 1.827v.75M12 18h.008v.008H12V18z" />
+      </svg>
+    ),
+  },
+  {
+    title: 'Solve a problem',
+    subtitle: 'Get step-by-step solutions to numerical and theoretical problems.',
+    prompt: 'Walk me through solving a definite integral using integration by parts.',
+    bgColor: 'bg-[#fef9ee] hover:bg-[#fef3dc] border-amber-100/90 hover:border-amber-200 dark:bg-[#27190a] dark:hover:bg-[#38230c] dark:border-amber-900/60 dark:hover:border-amber-600/60',
+    iconBg: 'bg-[#fef3c7] dark:bg-amber-950/80 text-[#d97706] dark:text-amber-400 border border-transparent dark:border-amber-800/40',
+    arrowHover: 'group-hover:bg-[#d97706] dark:group-hover:bg-amber-500 group-hover:border-[#d97706] dark:group-hover:border-amber-500 group-hover:text-white',
+    icon: (
+      <svg className="w-5 h-5" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
+        <path strokeLinecap="round" strokeLinejoin="round" d="M17.25 6.75L22.5 12l-5.25 5.25m-10.5 0L1.5 12l5.25-5.25m7.5-3l-4.5 16.5" />
+      </svg>
+    ),
+  },
+]
+
+const DASHBOARD_SUGGESTIONS = [
+  'Explain this topic',
+  'Summarize this document',
+  'Give me practice questions',
+  'Solve this problem',
+]
 
 export default function DashboardPage() {
   const router = useRouter()
@@ -25,44 +89,33 @@ export default function DashboardPage() {
   const [uploadError, setUploadError] = useState<string | null>(null)
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      if (session) {
-        axios.get(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/settings/`, {
-          headers: { Authorization: `Bearer ${session.access_token}` }
-        }).then(res => {
+    getAuthHeaders().then((headers) => {
+      if (!headers) return
+      axios.get(apiUrl('/api/v1/settings/'), { headers })
+        .then(res => {
           if (res.data?.llm_model) {
             setSelectedModel(res.data.llm_model)
           }
-        }).catch(() => {})
-      }
+        })
+        .catch(() => {})
     })
   }, [])
 
   const handleModelChange = async (newModel: string) => {
     setSelectedModel(newModel)
     try {
-      const { data: { session } } = await supabase.auth.getSession()
-      if (session) {
-        await axios.patch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/settings/`, {
-          llm_model: newModel
-        }, {
-          headers: { Authorization: `Bearer ${session.access_token}` }
-        })
+      const headers = await getAuthHeaders()
+      if (headers) {
+        await axios.patch(apiUrl('/api/v1/settings/'), { llm_model: newModel }, { headers })
       }
     } catch (e) {
       console.error(e)
     }
   }
 
-
   useEffect(() => {
     supabase.auth.getUser().then(({ data: { user } }) => {
-      if (user?.user_metadata?.full_name) {
-        setUserName(user.user_metadata.full_name.split(' ')[0])
-      } else if (user?.email) {
-        const namePart = user.email.split('@')[0]
-        setUserName(namePart.charAt(0).toUpperCase() + namePart.slice(1))
-      }
+      setUserName(getUserDisplayName(user))
     })
   }, [])
 
@@ -82,8 +135,8 @@ export default function DashboardPage() {
 
   const createChatMutation = useMutation({
     mutationFn: async ({ text, file }: { text: string; file: File | null }) => {
-      const { data: { session } } = await supabase.auth.getSession()
-      if (!session) throw new Error('No session')
+      const headers = await getAuthHeaders()
+      if (!headers) throw new Error('No session')
 
       const effectiveQuery = text.trim() || (file ? `Analyze ${file.name}` : '')
       if (!effectiveQuery) return
@@ -98,9 +151,10 @@ export default function DashboardPage() {
       }
 
       // 1. Create chat session
-      const res = await axios.post(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/chats/`, 
+      const res = await axios.post(
+        apiUrl('/api/v1/chats/'),
         { title, description: "Auto-generated chat" },
-        { headers: { Authorization: `Bearer ${session.access_token}` } }
+        { headers }
       )
       const chatId = res.data.id
 
@@ -109,12 +163,12 @@ export default function DashboardPage() {
         const formData = new FormData()
         formData.append('file', file)
         await axios.post(
-          `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/chats/${chatId}/documents/`,
+          apiUrl(`/api/v1/chats/${chatId}/documents/`),
           formData,
           {
             headers: {
+              ...headers,
               'Content-Type': 'multipart/form-data',
-              Authorization: `Bearer ${session.access_token}`
             },
             onUploadProgress: (progressEvent) => {
               if (progressEvent.total) {
@@ -133,9 +187,9 @@ export default function DashboardPage() {
       queryClient.invalidateQueries({ queryKey: ['chats'] })
       router.push(`/dashboard/chat/${data.chatId}?q=${encodeURIComponent(data.query)}`)
     },
-    onError: (err: any) => {
+    onError: (err: unknown) => {
       console.error('Failed to create chat or upload document:', err)
-      setUploadError(err.response?.data?.detail || 'Failed to upload document. Please try again.')
+      setUploadError(extractApiErrorMessage(err, 'Failed to upload document. Please try again.'))
       setIsCreating(false)
     }
   })
@@ -152,68 +206,6 @@ export default function DashboardPage() {
       handleSubmit(query)
     }
   }
-
-  const actionCards = [
-    {
-      title: 'Explain a concept',
-      subtitle: 'Get simple, step-by-step explanations for any topic.',
-      prompt: 'Can you explain the Krebs cycle in simple terms, step by step?',
-      bgColor: 'bg-[#f0faf5] hover:bg-[#e5f7ed] border-emerald-100/90 hover:border-emerald-200 dark:bg-[#0b2016] dark:hover:bg-[#0f2c1f] dark:border-emerald-900/60 dark:hover:border-emerald-600/60',
-      iconBg: 'bg-[#dcfce7] dark:bg-emerald-950/80 text-[#059669] dark:text-emerald-400 border border-transparent dark:border-emerald-800/40',
-      arrowHover: 'group-hover:bg-[#059669] dark:group-hover:bg-emerald-500 group-hover:border-[#059669] dark:group-hover:border-emerald-500 group-hover:text-white',
-      icon: (
-        <svg className="w-5 h-5" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
-          <path strokeLinecap="round" strokeLinejoin="round" d="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5a3.375 3.375 0 00-3.375-3.375H8.25m0 12.75h7.5m-7.5 3H12M10.5 2.25H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 00-9-9z" />
-        </svg>
-      )
-    },
-    {
-      title: 'Summarize my notes',
-      subtitle: 'Turn your study materials into clear and concise summaries.',
-      prompt: 'Summarize the key points from my Linear Algebra Problem Sets document.',
-      bgColor: 'bg-[#f6f4fe] hover:bg-[#eeeafd] border-purple-100/90 hover:border-purple-200 dark:bg-[#19142d] dark:hover:bg-[#231c40] dark:border-purple-900/60 dark:hover:border-purple-600/60',
-      iconBg: 'bg-[#ede9fe] dark:bg-purple-950/80 text-[#7c3aed] dark:text-purple-400 border border-transparent dark:border-purple-800/40',
-      arrowHover: 'group-hover:bg-[#7c3aed] dark:group-hover:bg-purple-500 group-hover:border-[#7c3aed] dark:group-hover:border-purple-500 group-hover:text-white',
-      icon: (
-        <svg className="w-5 h-5" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
-          <path strokeLinecap="round" strokeLinejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25H12" />
-        </svg>
-      )
-    },
-    {
-      title: 'Quiz me',
-      subtitle: 'Test your understanding with custom questions.',
-      prompt: "Quiz me with 5 questions on Newton's laws of motion.",
-      bgColor: 'bg-[#f0f8fe] hover:bg-[#e4f3fd] border-sky-100/90 hover:border-sky-200 dark:bg-[#0c1e33] dark:hover:bg-[#112947] dark:border-sky-900/60 dark:hover:border-sky-600/60',
-      iconBg: 'bg-[#e0f2fe] dark:bg-sky-950/80 text-[#0284c7] dark:text-sky-400 border border-transparent dark:border-sky-800/40',
-      arrowHover: 'group-hover:bg-[#0284c7] dark:group-hover:bg-sky-500 group-hover:border-[#0284c7] dark:group-hover:border-sky-500 group-hover:text-white',
-      icon: (
-        <svg className="w-5 h-5" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
-          <path strokeLinecap="round" strokeLinejoin="round" d="M9.879 7.519c1.171-1.025 3.071-1.025 4.242 0 1.172 1.025 1.172 2.687 0 3.712-.203.179-.43.326-.67.442-.745.361-1.45.999-1.45 1.827v.75M12 18h.008v.008H12V18z" />
-        </svg>
-      )
-    },
-    {
-      title: 'Solve a problem',
-      subtitle: 'Get step-by-step solutions to numerical and theoretical problems.',
-      prompt: 'Walk me through solving a definite integral using integration by parts.',
-      bgColor: 'bg-[#fef9ee] hover:bg-[#fef3dc] border-amber-100/90 hover:border-amber-200 dark:bg-[#27190a] dark:hover:bg-[#38230c] dark:border-amber-900/60 dark:hover:border-amber-600/60',
-      iconBg: 'bg-[#fef3c7] dark:bg-amber-950/80 text-[#d97706] dark:text-amber-400 border border-transparent dark:border-amber-800/40',
-      arrowHover: 'group-hover:bg-[#d97706] dark:group-hover:bg-amber-500 group-hover:border-[#d97706] dark:group-hover:border-amber-500 group-hover:text-white',
-      icon: (
-        <svg className="w-5 h-5" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
-          <path strokeLinecap="round" strokeLinejoin="round" d="M17.25 6.75L22.5 12l-5.25 5.25m-10.5 0L1.5 12l5.25-5.25m7.5-3l-4.5 16.5" />
-        </svg>
-      )
-    }
-  ]
-
-  const suggestions = [
-    'Explain this topic',
-    'Summarize this document',
-    'Give me practice questions',
-    'Solve this problem'
-  ]
 
   return (
     <div className="flex-1 flex flex-col h-full bg-[#f8fafc] dark:bg-[#070e18] relative overflow-y-auto selection:bg-emerald-500 selection:text-white transition-colors duration-300">
@@ -285,7 +277,7 @@ export default function DashboardPage() {
 
         {/* 2x2 Action Cards Grid */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 sm:gap-4 w-full max-w-2xl sm:max-w-3xl mb-4 sm:mb-6">
-          {actionCards.map((card, idx) => (
+          {ACTION_CARDS.map((card, idx) => (
             <button
               key={idx}
               type="button"
@@ -426,7 +418,7 @@ export default function DashboardPage() {
           <span className="text-[11px] sm:text-xs font-bold text-slate-600 dark:text-slate-400 mr-0.5 sm:mr-1">
             Try asking:
           </span>
-          {suggestions.map((item, idx) => (
+          {DASHBOARD_SUGGESTIONS.map((item, idx) => (
             <button
               key={idx}
               type="button"

@@ -11,14 +11,12 @@ export default function RegisterPage() {
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
   const router = useRouter();
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
     setError(null);
-    setMessage(null);
 
     const { data, error } = await supabase.auth.signUp({
       email,
@@ -182,12 +180,6 @@ export default function RegisterPage() {
               {error && (
                 <div className="mb-4 p-3 bg-red-50 text-red-700 rounded-xl text-xs border border-red-200/80 leading-relaxed font-medium">
                   {error}
-                </div>
-              )}
-
-              {message && (
-                <div className="mb-4 p-3 bg-emerald-50 text-emerald-800 rounded-xl text-xs border border-emerald-200/80 leading-relaxed font-medium">
-                  {message}
                 </div>
               )}
 
