@@ -6,8 +6,10 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -68,6 +70,9 @@ MODEL_CONFIG_MAP: Dict[str, Tuple[str, str]] = {
     "openai/gpt-oss-20b": ("groq", "openai/gpt-oss-20b"),
     "qwen/qwen3.8-27b": ("groq", "qwen/qwen3.8-27b"),
     "qwen/qwen3.6-27b": ("groq", "qwen/qwen3.8-27b"),
+    # Active NVIDIA Free Endpoint models
+    "nvidia/nemotron-3.5-bolt-e4b": ("nvidia", "nvidia/nemotron-3.5-bolt-e4b"),
+    "minimaxai/minimax-m3.1-flash": ("nvidia", "minimaxai/minimax-m3.1-flash"),
     # Short aliases
     "gpt-oss-120b": ("groq", "openai/gpt-oss-120b"),
     "gpt-oss-20b": ("groq", "openai/gpt-oss-20b"),
@@ -216,6 +221,14 @@ def _build_attempt_chain(primary_provider: str, primary_model: str) -> List[Tupl
         if settings.GEMINI_API_KEY:
             attempts.append(("gemini", primary_model, False))
             if primary_model != GEMINI_FALLBACK_MODEL:
+                attempts.append(("gemini", GEMINI_FALLBACK_MODEL, True))
+        attempts.append(("groq", DEFAULT_GROQ_MODEL, False))
+    elif primary_provider == "nvidia":
+        if settings.NVIDIA_API_KEY:
+            attempts.append(("nvidia", primary_model, False))
+        if settings.GEMINI_API_KEY:
+            attempts.append(("gemini", DEFAULT_GEMINI_MODEL, False))
+            if DEFAULT_GEMINI_MODEL != GEMINI_FALLBACK_MODEL:
                 attempts.append(("gemini", GEMINI_FALLBACK_MODEL, True))
         attempts.append(("groq", DEFAULT_GROQ_MODEL, False))
     else:
@@ -671,6 +684,63 @@ async def _prepare_provider_prompt(
     return prompt_cache[cache_key]
 
 
+async def _stream_nvidia_sse(
+    model_id: str,
+    messages: List[Dict[str, str]],
+    temperature: float,
+    max_tokens: int,
+) -> AsyncGenerator[Any, None]:
+    """Stream OpenAI-compatible SSE responses from NVIDIA Integrate API using httpx."""
+    api_key = (settings.NVIDIA_API_KEY or "").strip()
+    if not api_key:
+        raise RuntimeError("NVIDIA_API_KEY is not configured.")
+    base_url = (settings.NVIDIA_BASE_URL or "https://integrate.api.nvidia.com/v1").rstrip("/")
+    url = f"{base_url}/chat/completions"
+    payload = {
+        "model": model_id,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": True,
+    }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    timeout = httpx.Timeout(connect=10.0, read=STREAM_CHUNK_TIMEOUT_SECONDS, write=10.0, pool=10.0)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        async with client.stream("POST", url, headers=headers, json=payload) as resp:
+            if resp.status_code != 200:
+                body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
+                raise RuntimeError(f"NVIDIA API HTTP {resp.status_code}: {body}")
+            async for line in resp.aiter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if raw == "[DONE]":
+                    break
+                try:
+                    data = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                choices_raw = data.get("choices") or []
+                text_delta = ""
+                finish_reason = None
+                if choices_raw and isinstance(choices_raw[0], dict):
+                    delta = choices_raw[0].get("delta") or {}
+                    if isinstance(delta.get("content"), str):
+                        text_delta = delta["content"]
+                    finish_reason = choices_raw[0].get("finish_reason")
+                usage_raw = data.get("usage")
+                usage_ns = None
+                if isinstance(usage_raw, dict) and usage_raw.get("total_tokens"):
+                    usage_ns = SimpleNamespace(total_tokens=int(usage_raw["total_tokens"]))
+                yield SimpleNamespace(
+                    choices=[SimpleNamespace(delta=SimpleNamespace(content=text_delta), finish_reason=finish_reason)],
+                    usage=usage_ns,
+                )
+
+
 async def _open_provider_stream(
     provider: str,
     model_id: str,
@@ -678,7 +748,7 @@ async def _open_provider_stream(
     user_temp: float,
     out_max: int,
 ) -> Any:
-    """Open an async streaming completion on Gemini or Groq."""
+    """Open an async streaming completion on Gemini, NVIDIA, or Groq."""
     if provider == "gemini":
         # Deferred import avoids loading google-genai unless Gemini is invoked.
         from google.genai import types
@@ -694,6 +764,14 @@ async def _open_provider_stream(
             model=model_id,
             contents=contents,
             config=config,
+        )
+
+    if provider == "nvidia":
+        return _stream_nvidia_sse(
+            model_id=model_id,
+            messages=budgeted_messages,
+            temperature=user_temp,
+            max_tokens=out_max,
         )
 
     groq_kwargs = _build_groq_kwargs(

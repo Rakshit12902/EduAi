@@ -44,14 +44,28 @@ PROVIDER_BUDGETS: Dict[str, TokenBudget] = {
         max_output_tokens=2048,
         total_ceiling=7500,
     ),
+    "nvidia": TokenBudget(
+        provider="nvidia",
+        system_max=450,
+        context_max=2800,
+        history_max=1200,
+        last_assistant_cap=750,
+        older_turn_cap=200,
+        max_older_messages=4,
+        default_output_tokens=1536,
+        max_output_tokens=2048,
+        total_ceiling=6500,
+    ),
 }
 
 
 def get_budget(provider: str) -> TokenBudget:
-    """Return the token budget configuration for a provider ('groq' or 'gemini')."""
+    """Return the token budget configuration for a provider ('groq', 'gemini', or 'nvidia')."""
     key = (provider or "groq").lower()
     if key.startswith("gemini") or key == "google":
         return PROVIDER_BUDGETS["gemini"]
+    if key == "nvidia":
+        return PROVIDER_BUDGETS["nvidia"]
     return PROVIDER_BUDGETS["groq"]
 
 

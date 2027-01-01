@@ -26,6 +26,8 @@ class Settings(BaseSettings):
     # LLM APIs
     GROQ_API_KEY: str
     GEMINI_API_KEY: str = ""
+    NVIDIA_API_KEY: str = ""
+    NVIDIA_BASE_URL: str = "https://integrate.api.nvidia.com/v1"
     
     # Redis (optional; enables atomic sliding-window rate limiting)
     REDIS_URL: str = ""

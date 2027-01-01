@@ -9,7 +9,7 @@ export interface ModelOption {
   speed?: string
   capability?: string
   description: string
-  provider: 'google' | 'groq' | 'anthropic'
+  provider: 'google' | 'groq' | 'nvidia' | 'anthropic'
   hasInfo?: boolean
 }
 
@@ -62,6 +62,26 @@ export const AVAILABLE_MODELS: ModelOption[] = [
     capability: 'Code & Math',
     description: 'Specialized for writing code, algorithms, math problem-solving, and logic',
     provider: 'groq',
+    hasInfo: true
+  },
+  {
+    id: 'nvidia/nemotron-3.5-bolt-e4b',
+    name: 'Nemotron 3.5 Bolt E4B',
+    tier: 'Lightweight',
+    speed: 'Fast',
+    capability: 'Agentic Chat',
+    description: 'Compact NVIDIA model for reasoning, tool calling, and study Q&A (Free Endpoint)',
+    provider: 'nvidia',
+    hasInfo: true
+  },
+  {
+    id: 'minimaxai/minimax-m3.1-flash',
+    name: 'MiniMax M3.1 Flash',
+    tier: 'Multimodal',
+    speed: 'Fast',
+    capability: 'Coding & Agent',
+    description: 'Native multimodal MoE model for coding, agentic workflows, and problem-solving (Free Endpoint)',
+    provider: 'nvidia',
     hasInfo: true
   }
 ]
@@ -194,6 +214,10 @@ export default function ModelSelector({
                     {model.provider === 'google' ? (
                       <span className="text-[8px] sm:text-[9px] px-1 py-0.2 rounded bg-blue-50 dark:bg-blue-950/70 text-blue-600 dark:text-blue-300 font-semibold shrink-0 border border-blue-200/50 dark:border-blue-900/40">
                         Google
+                      </span>
+                    ) : model.provider === 'nvidia' ? (
+                      <span className="text-[8px] sm:text-[9px] px-1 py-0.2 rounded bg-lime-50 dark:bg-lime-950/70 text-lime-700 dark:text-lime-300 font-semibold shrink-0 border border-lime-200/60 dark:border-lime-900/40">
+                        NVIDIA
                       </span>
                     ) : (
                       <span className="text-[8px] sm:text-[9px] px-1 py-0.2 rounded bg-orange-50 dark:bg-orange-950/70 text-orange-600 dark:text-orange-300 font-semibold shrink-0 border border-orange-200/50 dark:border-orange-900/40">
