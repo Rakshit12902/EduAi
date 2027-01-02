@@ -57,7 +57,10 @@ _SUMMARY_INTENT_RE = re.compile(
     r"(?:entire|whole|full)\s+(?:youtube\s+)?(?:doc(?:ument)?|pdf|file|notes?|paper|report|resume|cv|video|tutorial|clip|talk|podcast|recording)|"
     r"saar|(?:poora|pura)\s+(?:doc(?:ument)?|pdf|file|notes?|video|lecture|tutorial)(?:\s+(?:samjhao|explain\s+karo))?|"
     r"is\s+(?:doc(?:ument)?|pdf|file|notes?|video|lecture|tutorial)\s+mein\s+kya\s+hai|"
-    r"kya\s+hai\s+is\s+(?:doc(?:ument)?|pdf|file|notes?|video|lecture|tutorial)"
+    r"kya\s+hai\s+is\s+(?:doc(?:ument)?|pdf|file|notes?|video|lecture|tutorial)|"
+    r"(?:my\s+)?(?:strengths?|weaknesses?)|where\s+(?:i\s+am|am\s+i)\s+(?:strong|weak)|"
+    r"areas?\s+to\s+improve|(?:review|evaluate|assess)\s+(?:my|this)\s+(?:profile|resume|cv|skills?|work|performance)|"
+    r"feedback\s+on\s+my"
     r")\b|सारांश|पूरे\s+(?:पीडीएफ|वीडियो)",
     re.IGNORECASE,
 )

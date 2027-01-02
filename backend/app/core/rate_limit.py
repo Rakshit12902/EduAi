@@ -175,13 +175,21 @@ async def check_rate_limit(
             return RateLimitResult(allowed=False, retry_after=retry_after, backend="redis")
         return RateLimitResult(allowed=True, retry_after=0, backend="redis")
     except Exception as exc:
-        _redis_cooldown_until = time.monotonic() + REDIS_FAILURE_COOLDOWN_SECONDS
+        err_msg = _scrub_credentials(str(exc))
+        err_lower = err_msg.lower()
+        is_dns_error = (
+            "error -2" in err_lower
+            or "name or service not known" in err_lower
+            or "gaierror" in type(exc).__name__.lower()
+        )
+        cooldown = 300.0 if is_dns_error else REDIS_FAILURE_COOLDOWN_SECONDS
+        _redis_cooldown_until = time.monotonic() + cooldown
         logger.warning(
             "Redis rate limit check failed for bucket=%s (%s: %s); failing open for %.0fs.",
             bucket,
             type(exc).__name__,
-            _scrub_credentials(str(exc)),
-            REDIS_FAILURE_COOLDOWN_SECONDS,
+            err_msg,
+            cooldown,
         )
         return RateLimitResult(allowed=True, retry_after=0, backend="fail_open")
 

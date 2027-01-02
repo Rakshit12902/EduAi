@@ -897,14 +897,17 @@ async def _stream_llm_with_fallback(
             if emitted_any_token:
                 raise
             logger.warning(
-                "LLM attempt failed before first token (provider=%s model=%s): %s. Trying fallback...",
+                "LLM attempt failed before first token (provider=%s model=%s): %s: %s. Trying fallback...",
                 provider,
                 model_id,
+                type(exc).__name__,
                 exc,
             )
 
     if not stream_succeeded:
-        raise RuntimeError(f"All LLM providers failed. Last error: {last_error}")
+        raise RuntimeError(
+            f"All LLM providers failed. Last error: {type(last_error).__name__}: {last_error}"
+        )
 
 
 async def _persist_assistant_turn(

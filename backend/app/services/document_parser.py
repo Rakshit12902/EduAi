@@ -56,8 +56,22 @@ def _get_max_pdf_pages() -> int:
         return DEFAULT_MAX_PDF_PAGES
 
 
+VISION_MODELS = ("gemini-3.6-flash", "gemini-3.8-flash", "gemini-2.5-flash")
+
+
+def _is_daily_quota_error(exc: Exception) -> bool:
+    """Detect daily free-tier quota exhaustion where retrying the same model is futile."""
+    msg = str(exc).lower()
+    return (
+        "per day" in msg
+        or "perday" in msg
+        or "requestsperday" in msg
+        or "generate_content_free_tier_requests" in msg
+    )
+
+
 def describe_image_multimodal(image_bytes: bytes) -> str:
-    """Generate OCR text and visual description using Gemini API to save RAM."""
+    """Generate OCR text and visual description using Gemini API with Flash model fallback."""
     if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
         logger.warning("Skipping image for Vision: empty or exceeds %d bytes", MAX_IMAGE_BYTES)
         return ""
@@ -85,26 +99,43 @@ def describe_image_multimodal(image_bytes: bytes) -> str:
             image = img.copy()
 
         total_attempts = 1 + len(VISION_RETRY_DELAYS)
-        for attempt in range(total_attempts):
-            try:
-                response = client.models.generate_content(
-                    model="gemini-3.6-flash",
-                    contents=[image, prompt],
-                )
-                return (response.text or "").strip()
-            except Exception as gen_err:
-                if attempt < len(VISION_RETRY_DELAYS) and _is_transient_vision_error(gen_err):
-                    delay = VISION_RETRY_DELAYS[attempt]
+        last_err: Optional[Exception] = None
+        for model_name in VISION_MODELS:
+            for attempt in range(total_attempts):
+                try:
+                    response = client.models.generate_content(
+                        model=model_name,
+                        contents=[image, prompt],
+                    )
+                    return (response.text or "").strip()
+                except Exception as gen_err:
+                    last_err = gen_err
+                    if _is_daily_quota_error(gen_err):
+                        logger.warning(
+                            "Gemini Vision daily quota exhausted on %s; trying next fallback model.",
+                            model_name,
+                        )
+                        break
+                    if attempt < len(VISION_RETRY_DELAYS) and _is_transient_vision_error(gen_err):
+                        delay = VISION_RETRY_DELAYS[attempt]
+                        logger.warning(
+                            "Transient Gemini Vision error on %s (attempt %d/%d), retrying in %.1fs: %s",
+                            model_name,
+                            attempt + 1,
+                            total_attempts,
+                            delay,
+                            type(gen_err).__name__,
+                        )
+                        time.sleep(delay)
+                        continue
                     logger.warning(
-                        "Transient Gemini Vision error (attempt %d/%d), retrying in %.1fs: %s",
-                        attempt + 1,
-                        total_attempts,
-                        delay,
+                        "Gemini Vision failed on %s (%s); trying next fallback model.",
+                        model_name,
                         type(gen_err).__name__,
                     )
-                    time.sleep(delay)
-                    continue
-                raise
+                    break
+        if last_err is not None:
+            raise last_err
         return ""
     except Image.DecompressionBombError:
         logger.warning("Rejected image due to Pillow DecompressionBombError")
