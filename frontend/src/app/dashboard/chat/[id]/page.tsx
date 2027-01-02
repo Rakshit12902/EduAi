@@ -10,7 +10,7 @@ import { getUserDisplayName } from '@/lib/format'
 import { supabase } from '@/lib/supabase'
 
 import ChatInput from '@/components/chat/ChatInput'
-import ChatMessage, { MessageSource } from '@/components/chat/ChatMessage'
+import ChatMessage, { MessageSource, type UserAttachment } from '@/components/chat/ChatMessage'
 import { UserMenu } from '@/components/layout/UserMenu'
 import { useSidebar } from '@/components/layout/SidebarContext'
 
@@ -28,6 +28,7 @@ type Message = {
   answer_type?: 'document' | 'general'
   feedback_rating?: number | null
   sources?: MessageSource[]
+  attachments?: UserAttachment[]
 }
 
 interface SseEventData {
@@ -95,6 +96,7 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
   const messagesContainerRef = useRef<HTMLDivElement>(null)
   const hasAutoSent = useRef(false)
   const isStreamingRef = useRef(false)
+  const sentAttachmentsRef = useRef<Map<string, UserAttachment[]>>(new Map())
 
   // Fetch user settings to synchronize model preference
   const { data: settingsData } = useQuery({
@@ -229,7 +231,8 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
     query: string, 
     documentIds: string[], 
     modelOrReplaceUrl?: string,
-    optionalReplaceUrl?: string
+    optionalReplaceUrl?: string,
+    attachments?: UserAttachment[]
   ) => {
     const headers = await getAuthHeaders()
     if (!headers) return
@@ -244,8 +247,12 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
       }
     }
 
+    if (attachments && attachments.length > 0) {
+      sentAttachmentsRef.current.set(query.trim(), attachments)
+    }
+
     const tempUserId = Date.now().toString()
-    setMessages(prev => [...prev, { id: tempUserId, role: 'user', content: query }])
+    setMessages(prev => [...prev, { id: tempUserId, role: 'user', content: query, attachments }])
     
     const tempAssistantId = (Date.now() + 1).toString()
     setMessages(prev => [...prev, { id: tempAssistantId, role: 'assistant', content: '', sources: [] }])
@@ -295,7 +302,13 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
       try {
         const res = await axios.get(apiUrl(`/api/v1/chats/${id}/messages/`), { headers })
         if (res.data && res.data.length > 0) {
-          setMessages(res.data)
+          setMessages(res.data.map((m: Message) => {
+            if (m.role === 'user') {
+              const savedAtt = sentAttachmentsRef.current.get(m.content.trim())
+              if (savedAtt) return { ...m, attachments: savedAtt }
+            }
+            return m
+          }))
         }
       } catch (syncErr) {
         console.error("Failed to sync final messages from server:", syncErr)
@@ -459,6 +472,7 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
                 content={msg.content} 
                 answer_type={msg.answer_type} 
                 sources={msg.sources} 
+                attachments={msg.attachments}
                 initialFeedback={msg.feedback_rating}
                 onRegenerate={() => handleRegenerate(idx)}
                 isRegenerating={isTyping && idx === messages.length - 1}
@@ -472,7 +486,7 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
       <div className="w-full pb-2 pt-1 shrink-0 z-20 relative bg-gradient-to-t from-[#edf4fe] dark:from-slate-950 via-[#edf4fe]/90 dark:via-slate-950/90 to-transparent">
         <ChatInput 
           chatId={id} 
-          onSendMessage={(q, docs, model) => handleSendMessage(q, docs, model)} 
+          onSendMessage={(q, docs, model, atts) => handleSendMessage(q, docs, model, undefined, atts)} 
           disabled={isTyping} 
           initialModel={activeModel}
           onModelChange={handleModelSelect}

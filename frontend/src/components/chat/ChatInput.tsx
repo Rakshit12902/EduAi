@@ -4,6 +4,7 @@ import { useState, useRef, useEffect } from 'react'
 import axios from 'axios'
 import { apiUrl, extractApiErrorMessage, getAuthHeaders } from '@/lib/api'
 import ModelSelector from '@/components/chat/ModelSelector'
+import type { UserAttachment } from '@/components/chat/ChatMessage'
 
 const MAX_VIDEO_POLL_ATTEMPTS = 110
 const ALLOWED_YT_HOSTS = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be'])
@@ -60,7 +61,7 @@ const CHAT_SUGGESTIONS = [
 interface ChatInputProps {
   chatId: string
   onUploadSuccess?: () => void
-  onSendMessage?: (query: string, documentIds: string[], model?: string) => void
+  onSendMessage?: (query: string, documentIds: string[], model?: string, attachments?: UserAttachment[]) => void
   disabled?: boolean
   initialModel?: string
   onModelChange?: (model: string) => void
@@ -73,7 +74,7 @@ export default function ChatInput({ chatId, onUploadSuccess, onSendMessage, disa
   const [isUploading, setIsUploading] = useState(false)
   const [uploadProgress, setUploadProgress] = useState(0)
   const [error, setError] = useState<string | null>(null)
-  const [uploadedFiles, setUploadedFiles] = useState<{name: string, id: string, size?: number}[]>([])
+  const [uploadedFiles, setUploadedFiles] = useState<UserAttachment[]>([])
   const [isVideoOpen, setIsVideoOpen] = useState(false)
   const [videoUrl, setVideoUrl] = useState('')
   const [videoPopoverError, setVideoPopoverError] = useState<string | null>(null)
@@ -272,7 +273,8 @@ export default function ChatInput({ chatId, onUploadSuccess, onSendMessage, disa
         }
       )
 
-      setUploadedFiles(prev => [...prev, { name: file.name, id: res.data.document_id, size: file.size }])
+      const previewUrl = file.type && file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined
+      setUploadedFiles(prev => [...prev, { name: file.name, id: res.data.document_id, size: file.size, type: file.type, previewUrl }])
       if (onUploadSuccess) onUploadSuccess()
       
       setTimeout(() => {
@@ -306,14 +308,24 @@ export default function ChatInput({ chatId, onUploadSuccess, onSendMessage, disa
     if (disabled || isUploading) return
 
     if (onSendMessage) {
-      onSendMessage(effectiveText || `Analyze uploaded documents`, uploadedFiles.map(f => f.id), selectedModel)
+      const attachmentsToSend = uploadedFiles.length > 0 ? [...uploadedFiles] : undefined
+      onSendMessage(
+        effectiveText || `Analyze uploaded documents`,
+        uploadedFiles.map(f => f.id).filter((id): id is string => Boolean(id)),
+        selectedModel,
+        attachmentsToSend
+      )
     }
     setQuery('')
     setUploadedFiles([]) // Clear attachments after sending
   }
 
   const removeAttachment = (indexToRemove: number) => {
-    setUploadedFiles(prev => prev.filter((_, idx) => idx !== indexToRemove))
+    setUploadedFiles(prev => {
+      const target = prev[indexToRemove]
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl)
+      return prev.filter((_, idx) => idx !== indexToRemove)
+    })
   }
 
   return (

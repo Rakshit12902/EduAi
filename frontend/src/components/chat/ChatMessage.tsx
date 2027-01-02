@@ -64,6 +64,24 @@ function getSafeYouTubeUrl(url?: string | null): string | null {
     : null
 }
 
+export interface UserAttachment {
+  id?: string
+  name: string
+  size?: number
+  type?: string
+  previewUrl?: string
+}
+
+function isImageAttachment(att: UserAttachment): boolean {
+  if (att.type && att.type.startsWith('image/')) return true
+  return /\.(png|jpe?g|webp|gif)$/i.test(att.name)
+}
+
+function getFileExtensionBadge(name: string): string {
+  const ext = name.split('.').pop()?.toUpperCase() || 'FILE'
+  return ext.slice(0, 4)
+}
+
 interface ChatMessageProps {
   id?: string
   chatId?: string
@@ -71,6 +89,7 @@ interface ChatMessageProps {
   content: string
   answer_type?: 'document' | 'general'
   sources?: MessageSource[]
+  attachments?: UserAttachment[]
   initialFeedback?: number | null
   onRegenerate?: () => void
   isRegenerating?: boolean
@@ -101,6 +120,7 @@ export default function ChatMessage({
   content, 
   answer_type, 
   sources,
+  attachments,
   initialFeedback,
   onRegenerate,
   isRegenerating
@@ -196,8 +216,52 @@ export default function ChatMessage({
           {/* User Message */}
           {isUser ? (
             <div className="flex flex-col items-end">
-              <div className="bg-[#d1fae5] dark:bg-emerald-950/80 text-slate-900 dark:text-emerald-100 font-medium px-3 sm:px-4 py-2 sm:py-2.5 rounded-2xl rounded-tr-xs shadow-2xs text-xs sm:text-sm leading-relaxed self-end border border-transparent dark:border-emerald-800/60 break-words max-w-full">
-                {cleanedContent}
+              <div className="bg-[#d1fae5] dark:bg-emerald-950/80 text-slate-900 dark:text-emerald-100 font-medium p-1.5 sm:p-2 rounded-2xl rounded-tr-xs shadow-2xs text-xs sm:text-sm leading-relaxed self-end border border-transparent dark:border-emerald-800/60 break-words max-w-[300px] sm:max-w-sm">
+                {attachments && attachments.length > 0 && (
+                  <div className="flex flex-col gap-1.5 mb-1.5">
+                    {attachments.map((att, attIdx) =>
+                      isImageAttachment(att) && att.previewUrl ? (
+                        <div
+                          key={att.id || attIdx}
+                          className="relative rounded-xl overflow-hidden bg-slate-900/10 dark:bg-black/30"
+                        >
+                          <img
+                            src={att.previewUrl}
+                            alt={att.name}
+                            className="w-full max-w-[280px] max-h-[300px] object-cover block"
+                          />
+                          <div className="absolute inset-x-0 bottom-0 px-2.5 py-1.5 bg-gradient-to-t from-black/80 via-black/55 to-transparent text-white text-[11px] font-semibold truncate">
+                            {att.name}
+                          </div>
+                        </div>
+                      ) : (
+                        <div
+                          key={att.id || attIdx}
+                          className="flex items-center gap-2.5 px-2.5 py-2 rounded-xl bg-white/80 dark:bg-emerald-900/50 border border-emerald-200/70 dark:border-emerald-700/50"
+                        >
+                          <span className="px-1.5 py-1 rounded-lg bg-[#059669] text-white text-[10px] font-bold tracking-wider shrink-0">
+                            {getFileExtensionBadge(att.name)}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-semibold text-slate-900 dark:text-emerald-50 truncate">
+                              {att.name}
+                            </p>
+                            {typeof att.size === 'number' && att.size > 0 && (
+                              <p className="text-[10px] text-slate-500 dark:text-emerald-300/80">
+                                {Math.max(1, Math.round(att.size / 1024))} KB
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      )
+                    )}
+                  </div>
+                )}
+                {cleanedContent && (
+                  <div className={attachments && attachments.length > 0 ? 'px-2 pb-1 pt-0.5' : 'px-1.5 sm:px-2 py-0.5'}>
+                    {cleanedContent}
+                  </div>
+                )}
               </div>
               <div className="flex items-center gap-1.5 mt-1 mr-1 text-slate-400 dark:text-slate-500 text-[10px] sm:text-[11px] font-medium select-none">
                 <span>Just now</span>
