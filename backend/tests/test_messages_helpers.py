@@ -50,8 +50,11 @@ class MessagesHelpersTests(unittest.TestCase):
 
     def test_parse_cited_indices_and_sanitize_excerpt(self):
         self.assertEqual(
-            messages._parse_cited_indices("See [S2], [S1; S3], state[S4], and [S9].", max_index=3),
-            [2, 1, 3],
+            messages._parse_cited_indices(
+                "See [S2], [S1; S3], \u3010S4\u3011, \uff3bS5, s2\uff3d, state[S4], and [S9].",
+                max_index=5,
+            ),
+            [2, 1, 3, 4, 5],
         )
         self.assertEqual(
             messages._sanitize_excerpt("[Page 2 Visual Content:\nLine 1\nLine 2]"),
@@ -95,6 +98,27 @@ class MessagesHelpersTests(unittest.TestCase):
         atype_ref, sse_ref, _ = messages._build_sources("This is not mentioned in the video.", chunks, True)
         self.assertEqual(atype_ref, AnswerType.general)
         self.assertEqual(sse_ref, [])
+
+        # Fullwidth CJK brackets 【S2】 (even below STRONG_UNCITED_SCORE) & 0.62 uncited fallback
+        atype_fw, sse_fw, _ = messages._build_sources("Detail here \u3010S2\u3011.", chunks, False)
+        self.assertEqual(atype_fw, AnswerType.document)
+        self.assertEqual(len(sse_fw), 1)
+        self.assertEqual(sse_fw[0]["tag"], "S2")
+
+        uncited_chunks = [
+            RetrievedChunk(
+                id=str(uuid.uuid4()),
+                score=0.62,
+                payload={"document_id": doc_id, "chunk_index": 4, "text": "Strong uncited match."},
+            )
+        ]
+        atype_u, sse_u, _ = messages._build_sources("Strong factual answer without brackets.", uncited_chunks, False)
+        self.assertEqual(atype_u, AnswerType.document)
+        self.assertEqual(len(sse_u), 1)
+
+        atype_ur, sse_ur, _ = messages._build_sources("This is not mentioned in the video.", uncited_chunks, False)
+        self.assertEqual(atype_ur, AnswerType.general)
+        self.assertEqual(sse_ur, [])
 
     def test_is_model_not_found_error(self):
         self.assertTrue(messages._is_model_not_found_error(RuntimeError("404 NOT_FOUND models/gemini-3.8-flash")))

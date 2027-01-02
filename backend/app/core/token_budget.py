@@ -2,7 +2,9 @@ import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
-_STALE_CITATION_RE = re.compile(r"(?<![A-Za-z0-9_])\[S\d+(?:\s*[,;]\s*S\d+)*\]")
+_STALE_CITATION_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[\[\u3010\uff3b][sS]\d+(?:\s*[,;\u3001]\s*[sS]\d+)*[\]\u3011\uff3d]"
+)
 
 
 @dataclass(frozen=True)

@@ -58,7 +58,7 @@ DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 GEMINI_FALLBACK_MODEL = "gemini-3.6-flash"
 STREAM_CHUNK_TIMEOUT_SECONDS = 30.0
-STRONG_UNCITED_SCORE = 0.75
+STRONG_UNCITED_SCORE = 0.58
 
 # Single source of truth mapping UI/legacy model IDs -> (provider, api_model_id).
 MODEL_CONFIG_MAP: Dict[str, Tuple[str, str]] = {
@@ -87,9 +87,11 @@ MODEL_CONFIG_MAP: Dict[str, Tuple[str, str]] = {
     "gemma-2-9b-it": ("groq", "openai/gpt-oss-20b"),
 }
 
-# Avoid matching code/array indexing like state[S1]; support [S1, S2] and [S1; S2].
-_CITATION_GROUP_RE = re.compile(r"(?<![A-Za-z0-9_])\[((?:S\d+\s*[,;]\s*)*S\d+)\]")
-_CITATION_NUM_RE = re.compile(r"S(\d+)")
+# Avoid matching code/array indexing like state[S1]; support ASCII [S1] and CJK fullwidth 【S1】/［S1］.
+_CITATION_GROUP_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[\[\u3010\uff3b]((?:[sS]\d+\s*[,;\u3001]\s*)*[sS]\d+)[\]\u3011\uff3d]"
+)
+_CITATION_NUM_RE = re.compile(r"[sS](\d+)")
 _MODEL_NOT_FOUND_STATUS_RE = re.compile(r"\b404\b")
 _REFUSAL_RE = re.compile(
     r"\b(?:cannot\s+find|could\s+not\s+find|do\s+not\s+know|don't\s+know|"
@@ -466,12 +468,12 @@ def _build_sources(
     else:
         max_uncited = max(float(getattr(ch, "score", 0.0)) for ch in prompt_chunks)
         logger.info("rag_uncited_response chunks_in_prompt=%d uncited_max_score=%.4f", len(prompt_chunks), max_uncited)
-        strong_pairs = [
-            (f"S{idx}", ch)
-            for idx, ch in enumerate(prompt_chunks, start=1)
-            if float(getattr(ch, "score", 0.0)) >= STRONG_UNCITED_SCORE
-        ]
-        selected_pairs = strong_pairs
+        if not _REFUSAL_RE.search(full_response or ""):
+            selected_pairs = [
+                (f"S{idx}", ch)
+                for idx, ch in enumerate(prompt_chunks, start=1)
+                if float(getattr(ch, "score", 0.0)) >= STRONG_UNCITED_SCORE
+            ]
 
     if not selected_pairs:
         return AnswerType.general, [], []

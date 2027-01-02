@@ -41,8 +41,8 @@ class TokenBudgetTests(unittest.TestCase):
 
     def test_strip_stale_citation_tags(self):
         self.assertEqual(
-            strip_stale_citation_tags("Fact one [S1] and two [S2, S3]. Keep arr[S1]!"),
-            "Fact one and two. Keep arr[S1]!",
+            strip_stale_citation_tags("Fact one [S1], two [S2, S3], three \u3010S4\u3011, four \uff3bS5\uff3d. Keep arr[S1]!"),
+            "Fact one, two, three, four. Keep arr[S1]!",
         )
         self.assertEqual(strip_stale_citation_tags(""), "")
 

@@ -170,9 +170,10 @@ export default function ChatMessage({
     }
   }
 
-  // Clean up any legacy warning text strings from display since badge is shown
+  // Clean up any legacy warning text strings and normalize fullwidth citation brackets (【S5】 -> [S5])
   const cleanedContent = content
     .replace(/^⚠️\s*This answer is from general knowledge,?\s*not your uploaded documents\.?\s*/i, '')
+    .replace(/[\u3010\uff3b]((?:[sS]\d+\s*[,;\u3001]\s*)*[sS]\d+)[\u3011\uff3d]/g, '[$1]')
     .trim()
 
   // Trust backend citation/threshold gating (RAG_MIN_SCORE + [S#] markers); deduplicate by document_id & page/timestamp locator.
